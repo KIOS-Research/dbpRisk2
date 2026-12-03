@@ -1,0 +1,519 @@
+/* ==========================================================================
+   dbpRisk 2.0 - interface theme
+   Applied only to the plugin's own panels and dialogs (never to QGIS itself).
+   @IMG@ is replaced at load time with the path of images/theme.
+
+   Palette
+     page      #f4f6fa     card      #ffffff     border   #dfe3ea
+     text      #1f2733     muted     #667085     accent   #1a73e8
+   ========================================================================== */
+
+QWidget {
+    color: #1f2733;
+}
+QWidget:disabled {
+    color: #a0a8b4;
+}
+/* keep the panel's own title bar in the colours of the active QGIS theme */
+QDockWidget {
+    color: palette(window-text);
+}
+
+#dockWidgetContents, QDialog {
+    background: #f4f6fa;
+}
+
+QLabel {
+    background: transparent;
+}
+
+/* Section headings */
+#label_10, #label_14, #label_30, #label_31, #label_37 {
+    color: #1f2733;
+    font-size: 10pt;
+    font-weight: 600;
+    padding: 4px 2px 0 2px;
+}
+
+/* ------------------------------------------------------------------ cards */
+QGroupBox {
+    background: #ffffff;
+    border: 1px solid #dfe3ea;
+    border-radius: 10px;
+    margin-top: 2px;
+    padding: 4px;
+}
+QGroupBox::title {
+    subcontrol-origin: margin;
+    subcontrol-position: top left;
+    left: 12px;
+    padding: 0 4px;
+    color: #475467;
+}
+
+/* ------------------------------------------------------------------- tabs */
+QTabWidget::pane {
+    background: #f4f6fa;
+    border: none;
+    border-top: 1px solid #dfe3ea;
+    top: -1px;
+}
+QTabWidget::tab-bar {
+    left: 6px;
+}
+QTabBar {
+    background: transparent;
+}
+QTabBar::tab {
+    background: transparent;
+    color: #5b6676;
+    border: 1px solid transparent;
+    border-bottom: none;
+    border-top-left-radius: 8px;
+    border-top-right-radius: 8px;
+    padding: 5px 12px;
+    margin-right: 2px;
+}
+QTabBar::tab:hover:!selected {
+    background: #e7ebf2;
+    color: #1f2733;
+}
+QTabBar::tab:selected {
+    background: #f4f6fa;
+    color: #1a73e8;
+    border-color: #dfe3ea;
+}
+QTabBar::tab:disabled {
+    color: #b4bcc8;
+}
+
+/* Inner tab set (scenario builder): flat tabs with an accent underline */
+#scenarios_tabs::pane {
+    background: #ffffff;
+    border: none;
+    border-top: 1px solid #e4e7ec;
+    top: -1px;
+}
+#scenarios_tabs QTabBar::tab {
+    border: none;
+    border-bottom: 2px solid transparent;
+    border-radius: 0;
+    padding: 4px 10px;
+    margin-right: 4px;
+}
+#scenarios_tabs QTabBar::tab:hover:!selected {
+    background: transparent;
+    border-bottom: 2px solid #c9d2df;
+}
+#scenarios_tabs QTabBar::tab:selected {
+    background: transparent;
+    border-bottom: 2px solid #1a73e8;
+}
+
+QStackedWidget, QStackedWidget > QWidget {
+    background: transparent;
+}
+
+/* ----------------------------------------------------------- scroll areas */
+QScrollArea {
+    background: transparent;
+    border: none;
+}
+QScrollArea > QWidget > QWidget {
+    background: transparent;
+}
+
+QScrollBar:vertical {
+    background: transparent;
+    width: 10px;
+    margin: 2px;
+}
+QScrollBar::handle:vertical {
+    background: #c5ccd6;
+    border-radius: 3px;
+    min-height: 28px;
+}
+QScrollBar:horizontal {
+    background: transparent;
+    height: 10px;
+    margin: 2px;
+}
+QScrollBar::handle:horizontal {
+    background: #c5ccd6;
+    border-radius: 3px;
+    min-width: 28px;
+}
+QScrollBar::handle:vertical:hover, QScrollBar::handle:horizontal:hover {
+    background: #a3adbb;
+}
+QScrollBar::add-line, QScrollBar::sub-line {
+    width: 0;
+    height: 0;
+    border: none;
+    background: none;
+}
+QScrollBar::add-page, QScrollBar::sub-page {
+    background: none;
+}
+
+/* ---------------------------------------------------------------- buttons */
+QPushButton {
+    background: #ffffff;
+    border: 1px solid #d0d5dd;
+    border-radius: 6px;
+    padding: 4px 10px;
+}
+QPushButton:hover {
+    background: #f0f5ff;
+    border-color: #a8c7fa;
+}
+QPushButton:pressed, QPushButton:checked {
+    background: #d3e3fd;
+    border-color: #1a73e8;
+}
+QPushButton:focus {
+    border-color: #1a73e8;
+}
+QPushButton:disabled {
+    background: #f2f4f7;
+    border-color: #e4e7ec;
+    color: #a0a8b4;
+}
+
+/* Primary actions */
+#run_simulation, #calculate_m, #calculate_risk_h, #plot, #export_pdf {
+    background: #1a73e8;
+    border: 1px solid #1a73e8;
+    color: #ffffff;
+    font-weight: 600;
+    padding: 5px 14px;
+}
+#run_simulation:hover, #calculate_m:hover, #calculate_risk_h:hover, #plot:hover, #export_pdf:hover {
+    background: #1765cc;
+    border-color: #1765cc;
+}
+#run_simulation:pressed, #calculate_m:pressed, #calculate_risk_h:pressed, #plot:pressed, #export_pdf:pressed {
+    background: #1558b0;
+    border-color: #1558b0;
+}
+#run_simulation:disabled, #calculate_m:disabled, #calculate_risk_h:disabled, #plot:disabled, #export_pdf:disabled {
+    background: #c9d7ee;
+    border-color: #c9d7ee;
+    color: #ffffff;
+}
+
+/* Destructive actions */
+#delete_action:hover, #clear_scenario:hover, #btnDelete:hover {
+    background: #fef3f2;
+    border-color: #fda29b;
+    color: #b42318;
+}
+
+QToolButton {
+    background: #ffffff;
+    border: 1px solid #d0d5dd;
+    border-radius: 6px;
+    padding: 2px 6px;
+}
+QToolButton:hover {
+    background: #f0f5ff;
+    border-color: #a8c7fa;
+}
+QToolButton:pressed, QToolButton:checked {
+    background: #d3e3fd;
+    border-color: #1a73e8;
+}
+QToolButton:disabled {
+    background: #f2f4f7;
+    border-color: #e4e7ec;
+}
+QToolButton[popupMode="1"], #hydraulic_model_button, #reaction_model_button {
+    padding-right: 18px;
+}
+QToolButton::menu-button {
+    border: none;
+    border-left: 1px solid #e4e7ec;
+    border-top-right-radius: 6px;
+    border-bottom-right-radius: 6px;
+    width: 16px;
+}
+QToolButton::menu-arrow {
+    image: url("@IMG@/chevron-down.svg");
+    width: 10px;
+    height: 10px;
+}
+QToolButton::menu-arrow:disabled {
+    image: url("@IMG@/chevron-down-off.svg");
+}
+QToolButton::menu-indicator {
+    image: none;
+}
+
+/* Buttons that sit on a toolbar stay flat (e.g. the plot navigation bar) */
+QToolBar {
+    background: transparent;
+    border: none;
+    spacing: 2px;
+}
+QToolBar QToolButton {
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 3px;
+}
+QToolBar QToolButton:hover {
+    background: #e7ebf2;
+}
+QToolBar QToolButton:pressed, QToolBar QToolButton:checked {
+    background: #d3e3fd;
+}
+
+/* ----------------------------------------------------------------- inputs */
+QLineEdit, QComboBox, QAbstractSpinBox {
+    background: #ffffff;
+    border: 1px solid #d0d5dd;
+    border-radius: 6px;
+    padding: 2px 8px;
+    selection-background-color: #d3e3fd;
+    selection-color: #1f2733;
+}
+QLineEdit:hover, QComboBox:hover, QAbstractSpinBox:hover {
+    border-color: #b4bcc8;
+}
+QLineEdit:focus, QComboBox:focus, QAbstractSpinBox:focus, QComboBox:on {
+    border-color: #1a73e8;
+}
+QLineEdit:disabled, QComboBox:disabled, QAbstractSpinBox:disabled {
+    background: #f2f4f7;
+    border-color: #e4e7ec;
+}
+QLineEdit:read-only {
+    background: #f8fafc;
+}
+
+/* The editor embedded in a spin box / editable combo must not draw a second frame */
+QAbstractSpinBox QLineEdit, QComboBox QLineEdit,
+QAbstractSpinBox QLineEdit:hover, QComboBox QLineEdit:hover,
+QAbstractSpinBox QLineEdit:focus, QComboBox QLineEdit:focus,
+QAbstractSpinBox QLineEdit:disabled, QComboBox QLineEdit:disabled {
+    background: transparent;
+    border: none;
+    border-radius: 0;
+    padding: 0;
+}
+
+/* Search boxes: rounded like a browser address bar, with a magnifier */
+#scenario_search, #nodeSearchInput, #injection_search_widget, #init_conc_search_widget {
+    border-radius: 12px;
+    padding: 2px 10px 2px 28px;
+    background-color: #ffffff;
+    background-image: url("@IMG@/search-field.svg");
+    background-repeat: no-repeat;
+    background-position: left center;
+}
+#scenario_search:disabled, #nodeSearchInput:disabled,
+#injection_search_widget:disabled, #init_conc_search_widget:disabled {
+    background-color: #f2f4f7;
+    border-color: #e4e7ec;
+}
+
+/* Combo boxes */
+QComboBox {
+    padding-right: 24px;
+}
+QComboBox::drop-down {
+    subcontrol-origin: padding;
+    subcontrol-position: center right;
+    width: 22px;
+    border: none;
+    background: transparent;
+}
+QComboBox::down-arrow {
+    image: url("@IMG@/chevron-down.svg");
+    width: 12px;
+    height: 12px;
+}
+QComboBox::down-arrow:disabled {
+    image: url("@IMG@/chevron-down-off.svg");
+}
+QComboBox QAbstractItemView {
+    background: #ffffff;
+    border: 1px solid #d0d5dd;
+    outline: 0;
+    padding: 2px;
+    selection-background-color: #e8f0fe;
+    selection-color: #1f2733;
+}
+
+/* Spin boxes and date fields */
+QAbstractSpinBox {
+    padding-right: 20px;
+}
+QAbstractSpinBox::up-button {
+    subcontrol-origin: border;
+    subcontrol-position: top right;
+    width: 18px;
+    border: none;
+    border-top-right-radius: 6px;
+    background: transparent;
+    margin: 1px 1px 0 0;
+}
+QAbstractSpinBox::down-button {
+    subcontrol-origin: border;
+    subcontrol-position: bottom right;
+    width: 18px;
+    border: none;
+    border-bottom-right-radius: 6px;
+    background: transparent;
+    margin: 0 1px 1px 0;
+}
+QAbstractSpinBox::up-button:hover, QAbstractSpinBox::down-button:hover {
+    background: #e8f0fe;
+}
+QAbstractSpinBox::up-button:pressed, QAbstractSpinBox::down-button:pressed {
+    background: #d3e3fd;
+}
+QAbstractSpinBox::up-arrow {
+    image: url("@IMG@/chevron-up.svg");
+    width: 10px;
+    height: 10px;
+}
+QAbstractSpinBox::down-arrow {
+    image: url("@IMG@/chevron-down.svg");
+    width: 10px;
+    height: 10px;
+}
+QAbstractSpinBox::up-arrow:disabled, QAbstractSpinBox::up-arrow:off {
+    image: url("@IMG@/chevron-up-off.svg");
+}
+QAbstractSpinBox::down-arrow:disabled, QAbstractSpinBox::down-arrow:off {
+    image: url("@IMG@/chevron-down-off.svg");
+}
+
+/* Check boxes and radio buttons */
+QCheckBox, QRadioButton {
+    background: transparent;
+    spacing: 6px;
+}
+QCheckBox::indicator, QRadioButton::indicator, QAbstractItemView::indicator {
+    width: 14px;
+    height: 14px;
+    background: #ffffff;
+    border: 1px solid #98a2b3;
+}
+QCheckBox::indicator, QAbstractItemView::indicator {
+    border-radius: 4px;
+}
+QRadioButton::indicator {
+    border-radius: 8px;
+}
+QCheckBox::indicator:hover, QRadioButton::indicator:hover, QAbstractItemView::indicator:hover {
+    border-color: #1a73e8;
+}
+QCheckBox::indicator:checked, QAbstractItemView::indicator:checked {
+    width: 16px;
+    height: 16px;
+    border: none;
+    background: transparent;
+    image: url("@IMG@/check-on.svg");
+}
+QRadioButton::indicator:checked {
+    width: 16px;
+    height: 16px;
+    border: none;
+    background: transparent;
+    image: url("@IMG@/radio-on.svg");
+}
+QCheckBox::indicator:disabled, QRadioButton::indicator:disabled {
+    background: #f2f4f7;
+    border-color: #d0d5dd;
+}
+QCheckBox::indicator:checked:disabled {
+    background: transparent;
+    image: url("@IMG@/check-on-off.svg");
+}
+QRadioButton::indicator:checked:disabled {
+    background: transparent;
+    image: url("@IMG@/radio-on-off.svg");
+}
+
+/* -------------------------------------------------- tables, trees, lists */
+QTableView, QTreeView, QListView, QTextEdit, QTextBrowser, QPlainTextEdit {
+    background: #ffffff;
+    alternate-background-color: #f8fafc;
+    border: 1px solid #dfe3ea;
+    border-radius: 4px;
+    selection-background-color: #d3e3fd;
+    selection-color: #1f2733;
+    outline: 0;
+}
+QTableView {
+    gridline-color: #eef1f5;
+}
+QTableView::item:selected, QTreeView::item:selected, QListView::item:selected {
+    background: #d3e3fd;
+    color: #1f2733;
+}
+QTreeView::item, QListView::item {
+    padding: 3px 4px;
+}
+QTreeView::item:hover, QListView::item:hover {
+    background: #f0f5ff;
+}
+QHeaderView {
+    background: transparent;
+}
+QHeaderView::section {
+    background: #f3f5f9;
+    color: #475467;
+    border: none;
+    border-bottom: 1px solid #dfe3ea;
+    border-right: 1px solid #e9ecf1;
+    padding: 5px 8px;
+    font-weight: 600;
+}
+QTableCornerButton::section {
+    background: #f3f5f9;
+    border: none;
+    border-bottom: 1px solid #dfe3ea;
+    border-right: 1px solid #e9ecf1;
+}
+
+/* ------------------------------------------------------ menus and tooltips */
+QMenu {
+    background: #ffffff;
+    border: 1px solid #d0d5dd;
+    padding: 4px;
+}
+QMenu::item {
+    background: transparent;
+    padding: 5px 22px 5px 10px;
+}
+QMenu::item:selected {
+    background: #e8f0fe;
+    color: #1f2733;
+}
+QMenu::item:disabled {
+    color: #a0a8b4;
+}
+QMenu::icon {
+    padding-left: 6px;
+}
+QMenu::separator {
+    height: 1px;
+    background: #e4e7ec;
+    margin: 4px 6px;
+}
+
+QToolTip {
+    background: #1f2733;
+    color: #ffffff;
+    border: 1px solid #1f2733;
+    padding: 4px 6px;
+}
+
+QFrame#nav_bar {
+    background: #ffffff;
+    border: 1px solid #dfe3ea;
+    border-radius: 8px;
+}

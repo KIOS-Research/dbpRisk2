@@ -6,7 +6,7 @@
 #
 # WARNING! All changes made in this file will be lost!
 
-from PyQt5 import QtCore
+from qgis.PyQt import QtCore
 
 qt_resource_data = b"\
 \x00\x00\x01\x3f\
@@ -92,4 +92,6 @@ def qInitResources():
 def qCleanupResources():
     QtCore.qUnregisterResourceData(0x01, qt_resource_struct, qt_resource_name, qt_resource_data)
 
-qInitResources()
+# PyQt6 has no compiled-resource support; icons are loaded from files instead.
+if hasattr(QtCore, "qRegisterResourceData"):
+    qInitResources()

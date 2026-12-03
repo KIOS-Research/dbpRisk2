@@ -35,15 +35,15 @@ import os
 
 from qgis.PyQt.QtCore import QCoreApplication
 from qgis.core import (QgsProcessingAlgorithm,
+                       QgsProcessingException,
                        QgsProcessingParameterString, QgsMessageLog, Qgis)
 
 try:
- import pandas as pd
+    import pandas as pd
 except ImportError as e:
     QgsMessageLog.logMessage(
         f"Missing required package(s): {e}. Install the plugin dependencies listed in "
-        "installpackages/requirements.txt (the plugin offers to install these automatically on load).",
-        "dbpRisk", Qgis.Critical)
+        "installpackages/requirements.txt.", "dbpRisk", Qgis.MessageLevel.Critical)
 
 
 class dbpriskappAlgorithm(QgsProcessingAlgorithm):
@@ -96,18 +96,30 @@ class dbpriskappAlgorithm(QgsProcessingAlgorithm):
             if os.path.exists(plugin_dir):
                 break
 
-        input_parameters = json.loads(dict_str)
-        df = pd.read_excel(input_parameters["excel_file"], engine='openpyxl')
-        input_parameters["excel_file"] = df
-        input_parameters["feedback"] = feedback
-        sim = WaterQualitySimulation(**input_parameters)
-        sim.setup_simulation()
-        [results, node_id, species_names_function, MSX_comps, global_times, soeciesnamesmsx,
-         MSXunits, mes] = sim.run_simulation()
-        summary_output_path = os.path.join(plugin_dir, "data", "tmp_data", "min_max_mean.xlsx")
-        summary_output_path_uncertainty = os.path.join(plugin_dir, "data", "tmp_data", "min_max_mean_uncertainty.xlsx")
-        sim.exportMSXstatistics(summary_output_path, nodeids=True, nodeindex=False)
-        sim.exportMSXstatistics_uncertainty(summary_output_path_uncertainty, nodeids=True, nodeindex=False)
+        try:
+            input_parameters = json.loads(dict_str)
+            excel_path = input_parameters.get("excel_file")
+            if excel_path:
+                df = pd.read_excel(excel_path, engine='openpyxl')
+            else:
+                df = None
+                feedback.pushInfo("No sensor data loaded: running with the constant values of the scenario.")
+            input_parameters["excel_file"] = df
+            input_parameters["feedback"] = feedback
+            sim = WaterQualitySimulation(**input_parameters)
+            sim.setup_simulation()
+            [results, node_id, species_names_function, MSX_comps, global_times, soeciesnamesmsx,
+             MSXunits, mes] = sim.run_simulation()
+            summary_output_path = os.path.join(plugin_dir, "data", "tmp_data", "min_max_mean.xlsx")
+            summary_output_path_uncertainty = os.path.join(plugin_dir, "data", "tmp_data",
+                                                           "min_max_mean_uncertainty.xlsx")
+            sim.exportMSXstatistics(summary_output_path, nodeids=True, nodeindex=False)
+            sim.exportMSXstatistics_uncertainty(summary_output_path_uncertainty, nodeids=True, nodeindex=False)
+        except Exception as e:
+            import traceback
+            feedback.reportError(f"DBP_ERROR: {e}")
+            feedback.pushInfo(traceback.format_exc())
+            raise QgsProcessingException(str(e))
 
         self.OUTPUT = {
             "results": results,

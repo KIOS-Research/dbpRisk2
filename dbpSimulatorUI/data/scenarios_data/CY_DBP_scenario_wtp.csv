@@ -1,0 +1,10 @@
+"NodeID: WTP, Species: C_SRA, Pattern: UV254f(DWTP_outlet), Type: Set Point Booster, Injection Rate: 1.0, Uncertainty (%): 0.0"
+"NodeID: WTP, Species: THMs, Pattern: None, Type: Set Point Booster, Injection Rate: 55.0, Uncertainty (%): 0.0"
+"NodeID: WTP, Species: HAAs, Pattern: None, Type: Set Point Booster, Injection Rate: 15.0, Uncertainty (%): 0.0"
+"Chemical Parameter: NOM_SURR, Value: 0.7, Uncertainty (%): 0.0"
+"Chemical Parameter: Y_NOM_SURR, Value: 0.8, Uncertainty (%): 0.0"
+Simulation duration (days): 7
+"NodeID: WTP, Species: CL2, Pattern: FCL(DWTP_outlet), Type: Set Point Booster, Injection Rate: 1.0, Uncertainty (%): 0.0"
+"NodeID: WTP, Species: TEMP, Pattern: None, Type: Set Point Booster, Injection Rate: 23.0, Uncertainty (%): 0.0"
+"NodeID: 414, Species: CL2, Pattern: FCL(Tank_outlet), Type: Mass Inflow Booster, Injection Rate: 10000.0, Uncertainty (%): 0.0"
+"Chemical Parameter: T_ENV, Value: 27.0, Uncertainty (%): 0.0"

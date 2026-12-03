@@ -21,27 +21,32 @@
  *                                                                         *
  ***************************************************************************/
 """
+import logging
 import csv
 import html
 import importlib
 import json
 import os
-import pathlib
 import re
 import shutil
-import webbrowser
+import sys
 from shutil import copyfile
 from qgis.PyQt.QtWidgets import QGroupBox
-from PyQt5.QtCore import Qt, QUrl, QSize
-from PyQt5.QtGui import QColor, QFont, QDesktopServices
-from PyQt5.QtWidgets import (QDialog, QVBoxLayout, QLabel, QDialogButtonBox,
+from qgis.PyQt.QtCore import Qt, QUrl, QSize
+from qgis.PyQt.QtGui import QColor, QFont, QDesktopServices
+from qgis.PyQt.QtWidgets import (QDialog, QVBoxLayout, QLabel, QDialogButtonBox,
                              QTextEdit, QPushButton, QToolBar, QFileDialog, QCompleter,
-                             QTextBrowser, QAction, QToolButton, QMenu, QWidgetAction,
+                             QTextBrowser, QToolButton, QMenu, QWidgetAction,
                              QDockWidget, QWidget, QMessageBox, QTableWidgetItem,
-                             QGridLayout, QSizePolicy, QTableWidget, QHeaderView, QAbstractItemView)
+                             QGridLayout, QSizePolicy, QTableWidget, QHeaderView, QAbstractItemView,
+                             QComboBox, QSpinBox, QFormLayout)
+try:  # Qt6: QAction moved from QtWidgets to QtGui
+    from qgis.PyQt.QtGui import QAction
+except ImportError:
+    from qgis.PyQt.QtWidgets import QAction
 from processing.core.Processing import Processing
 from qgis.PyQt import uic
-from qgis.PyQt.QtCore import QSettings, QTranslator, QCoreApplication, QTimer
+from qgis.PyQt.QtCore import QSettings, QTranslator, QCoreApplication, QTimer, QObject, QEvent
 from qgis.PyQt.QtGui import QIcon
 # from .app.processing_task import ProcessingTask
 from qgis.core import (
@@ -49,7 +54,8 @@ from qgis.core import (
     QgsGraduatedSymbolRenderer, QgsRendererRange, QgsSymbol,
     QgsTask, QgsApplication,
     QgsPalLayerSettings, QgsSettings,
-    QgsVectorLayerJoinInfo, QgsMessageLog
+    QgsVectorLayerJoinInfo, QgsClassificationEqualInterval,
+    QgsGradientColorRamp, QgsGradientStop, QgsMessageLog
 )
 
 # Import the code for the DockWidget
@@ -67,18 +73,254 @@ try:
 except ImportError as e:
     QgsMessageLog.logMessage(
         f"Missing required package(s): {e}. Install the plugin dependencies listed in "
-        "installpackages/requirements.txt (the plugin offers to install these automatically on load).",
-        "dbpRisk", Qgis.Critical)
+        "installpackages/requirements.txt.", "dbpRisk", Qgis.MessageLevel.Critical)
 try:
     import matplotlib.pyplot as plt
-    from matplotlib.backends.backend_qt5agg import NavigationToolbar2QT as NavigationToolbar
-    from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
+    from matplotlib.backends.backend_qtagg import NavigationToolbar2QT as NavigationToolbar
+    from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
     from matplotlib.figure import Figure
 except ImportError as e:
     QgsMessageLog.logMessage(
         f"Missing required package(s): {e}. Install the plugin dependencies listed in "
-        "installpackages/requirements.txt (the plugin offers to install these automatically on load).",
-        "dbpRisk", Qgis.Critical)
+        "installpackages/requirements.txt.", "dbpRisk", Qgis.MessageLevel.Critical)
+
+from .epyt_compat import install as _install_epyt_compat
+_install_epyt_compat()
+from ..dbpriskapp.fetch_db_task import FetchDbDataTask
+
+
+def _project_sources_exist(project_path):
+    import zipfile
+    try:
+        if project_path.lower().endswith('.qgz'):
+            with zipfile.ZipFile(project_path) as z:
+                names = [n for n in z.namelist() if n.lower().endswith('.qgs')]
+                if not names:
+                    return False
+                xml = z.read(names[0]).decode('utf-8', errors='ignore')
+        else:
+            with open(project_path, 'r', encoding='utf-8', errors='ignore') as fh:
+                xml = fh.read()
+    except Exception:
+        return False
+    base = os.path.dirname(project_path)
+    for src in re.findall(r'<datasource>([^<|]+?\.shp)', xml, flags=re.IGNORECASE):
+        src = html.unescape(src)
+        path = src if os.path.isabs(src) else os.path.normpath(os.path.join(base, src))
+        if not os.path.exists(path):
+            return False
+    return True
+
+
+def _visible_nav_toolbar(nav_bar):
+    try:
+        import matplotlib
+        img_dir = os.path.join(matplotlib.get_data_path(), "images")
+        actions = getattr(nav_bar, "_actions", None) or {}
+        for text, _tooltip, image_file, callback in getattr(nav_bar, "toolitems", []):
+            action = actions.get(callback)
+            if text is None or action is None or not image_file:
+                continue
+            for name in (image_file + ".svg", image_file + "_large.png", image_file + ".png"):
+                path = os.path.join(img_dir, name)
+                if os.path.exists(path):
+                    icon = QIcon(path)
+                    if not icon.isNull():
+                        action.setIcon(icon)
+                        break
+        loc_label = getattr(nav_bar, "locLabel", None)
+        if loc_label is not None:
+            loc_label.setStyleSheet("color: #344054;")
+    except Exception:
+        logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
+    return nav_bar
+
+
+def _repair_project_sources(project_path, shapefile_dir):
+    import zipfile
+    if not project_path.lower().endswith('.qgz') or not os.path.isfile(project_path):
+        return 0
+    try:
+        with zipfile.ZipFile(project_path) as z:
+            infos = z.infolist()
+            parts = {i.filename: z.read(i.filename) for i in infos}
+    except Exception:
+        return 0
+    qgs_name = next((n for n in parts if n.lower().endswith('.qgs')), None)
+    if qgs_name is None:
+        return 0
+    xml = parts[qgs_name].decode('utf-8')
+    base = os.path.dirname(os.path.abspath(project_path))
+    absolute = re.search(r'<Absolute type="bool">true</Absolute>', xml) is not None
+    try:
+        rel_dir = os.path.relpath(shapefile_dir, base).replace(os.sep, '/')
+    except ValueError:  # different drive on Windows
+        absolute = True
+    changed = 0
+
+    def fixed(escaped):
+        nonlocal changed
+        path = html.unescape(escaped)
+        file_part, sep, rest = path.partition('|')
+        if not file_part.lower().endswith('.shp'):
+            return escaped
+        full = file_part if os.path.isabs(file_part) else os.path.normpath(os.path.join(base, file_part))
+        if os.path.exists(full):
+            return escaped
+        name = re.split(r'[\\/]', file_part)[-1]
+        candidate = os.path.join(shapefile_dir, name)
+        if not os.path.exists(candidate):
+            return escaped
+        changed += 1
+        new = (candidate.replace(os.sep, '/') if absolute else f"{rel_dir}/{name}") + sep + rest
+        return html.escape(new, quote=True).replace('&#x27;', "'")
+
+    xml = re.sub(r'(<datasource>)([^<]*)(</datasource>)',
+                 lambda m: m.group(1) + fixed(m.group(2)) + m.group(3), xml)
+    xml = re.sub(r'(<layer-tree-layer\b[^>]*?\ssource=")([^"]*)(")',
+                 lambda m: m.group(1) + fixed(m.group(2)) + m.group(3), xml)
+    if not changed:
+        return 0
+    parts[qgs_name] = xml.encode('utf-8')
+    tmp_path = project_path + '.tmp'
+    with zipfile.ZipFile(tmp_path, 'w') as z:
+        for info in infos:
+            z.writestr(info, parts[info.filename], compress_type=info.compress_type)
+    os.replace(tmp_path, project_path)
+    return changed
+
+
+class _ConfirmClickFilter(QObject):
+
+    def __init__(self, title, question, parent=None):
+        super().__init__(parent)
+        self.title = title
+        self.question = question
+
+    def eventFilter(self, obj, event):
+        try:
+            if event.type() != QEvent.Type.MouseButtonRelease or event.button() != Qt.MouseButton.LeftButton:
+                return False
+            pos = event.position().toPoint() if hasattr(event, 'position') else event.pos()
+            if not obj.rect().contains(pos):
+                return False
+            obj.setDown(False)
+            reply = QMessageBox.question(
+                obj.window(), self.title, self.question,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+            if reply == QMessageBox.StandardButton.Yes:
+                action = obj.defaultAction()
+                if action is not None:
+                    action.trigger()
+            return True  # the click has been handled here
+        except Exception:
+            return False
+
+
+class _CloseWatcher(QObject):
+    """Calls *callback* when the watched window is about to close."""
+
+    def __init__(self, callback, parent=None):
+        super().__init__(parent)
+        self.callback = callback
+
+    def eventFilter(self, obj, event):
+        try:
+            if event.type() == QEvent.Type.Close:
+                self.callback()
+        except Exception:
+            logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
+        return False
+
+
+BOOSTER_TIME_STEP = 300
+
+_MSX_UNIT_TEXT = {
+    "MG": "mg/L", "UG": "µg/L", "µG": "µg/L", "ΜG": "µg/L",
+    "MOLE": "mol/L", "MOL": "mol/L", "MMOL": "mmol/L", "UMOL": "µmol/L",
+    "HR": "h", "HRS": "h", "HOUR": "h", "HOURS": "h",
+    "C": "°C", "DEGC": "°C", "°C": "°C",
+    "ABS/M": "abs/m",
+}
+_MSX_CONCENTRATION_UNITS = {"MG", "UG", "µG", "ΜG", "MOLE", "MOL", "MMOL", "UMOL"}
+_MSX_SPECIES_NAMES = {"TEMP": "Temperature", "WATERAGE": "Water age", "AGE": "Water age"}
+_MSX_UNIT_ORDER = {"MG": 0, "UG": 1, "µG": 1, "ΜG": 1, "MOLE": 2, "MOL": 2, "MMOL": 2, "UMOL": 2,
+                   "C": 3, "DEGC": 3, "°C": 3, "HR": 4, "HRS": 4, "HOUR": 4, "HOURS": 4, "ABS/M": 5}
+
+SENSOR_NODES = (("dist412", "DMA_DP3"), ("dist1268", "DMA_inlet"),
+                ("OutChl", "Tank_outlet"), ("WTP", "DWTP_outlet"))
+_NODE_TO_SENSOR = dict(SENSOR_NODES)
+
+NOM_SPECIES = ("C_SRA", "C_FRA")
+
+MAP_CLASSIFICATION_MODES = (
+    ("Equal Count (Quantile)", "Quantile"),
+    ("Equal Interval", "EqualInterval"),
+    ("Logarithmic Scale", "Logarithmic"),
+    ("Natural Breaks (Jenks)", "Jenks"),
+    ("Pretty Breaks", "Pretty"),
+    ("Standard Deviation", "StdDev"),
+    ("Fixed thresholds (CL2/THMs/HAAs)", "Thresholds"),
+)
+_CLASSIFICATION_CLASS_NAMES = {
+    "Quantile": "QgsClassificationQuantile", "EqualInterval": "QgsClassificationEqualInterval",
+    "Logarithmic": "QgsClassificationLogarithmic", "Jenks": "QgsClassificationJenks",
+    "Pretty": "QgsClassificationPrettyBreaks", "StdDev": "QgsClassificationStandardDeviation",
+}
+DEFAULT_MAP_MODE = "Quantile"  # Equal Count (Quantile)
+DEFAULT_MAP_CLASSES = 5
+
+
+def _msx_unit_key(unit):
+    return str(unit or "").strip().upper()
+
+
+def surrogate_unit(pattern):
+    text = str(pattern or "").strip()
+    if not text or text.lower() == "none":
+        return None
+    base = os.path.basename(text.replace("\\", "/"))
+    if base.lower().endswith((".csv", ".xls", ".xlsx")):
+        base = os.path.splitext(base)[0]
+    name = base.split("(", 1)[0].upper()  # 'UV254f(DWTP_outlet)' -> 'UV254F'
+    if re.search(r"UV\s*_?254", name):
+        return "ABS/M"
+    if re.search(r"(?<![A-Z])(TOC|DOC)(?![A-Z])", name):
+        return "MG"
+    return None
+
+
+def msx_axis_label(unit, species):
+    """Y-axis label for the species that share one MSX unit, e.g. 'Temperature (°C)'."""
+    key = _msx_unit_key(unit)
+    unit_txt = _MSX_UNIT_TEXT.get(key, str(unit or "").strip())
+    names = list(dict.fromkeys(_MSX_SPECIES_NAMES.get(str(s).upper(), str(s)) for s in species))
+    if len(names) == 1:
+        name = names[0]
+    elif key in _MSX_CONCENTRATION_UNITS:
+        name = "Concentration"
+    else:
+        name = ", ".join(names) if names else "Value"
+    return f"{name} ({unit_txt})" if unit_txt else name
+
+
+def _clean_unit_text(unit):
+    """Repair units that were saved with the wrong encoding (e.g. 'Β°C' or 'Â°C' -> '°C')."""
+    u = str(unit or "").strip()
+    return u.replace("Β°", "°").replace("Â°", "°")
+
+
+def _apply_theme(widget, full=False):
+    try:
+        from . import ui_theme
+        if full:
+            ui_theme.polish(widget)
+        else:
+            ui_theme.apply_theme(widget)
+            ui_theme.pointer_cursors(widget)
+    except Exception:
+        logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
 
 
 def get_desktop_path():
@@ -90,7 +332,7 @@ def get_desktop_path():
 
 class PopulatePatternTask(QgsTask):
     def __init__(self, file_path, plugin_instance):
-        super().__init__("Populate multiplication pattern", QgsTask.CanCancel)
+        super().__init__("Populate multiplication pattern", QgsTask.Flag.CanCancel)
         self.file_path = file_path
         self.plugin = plugin_instance
         self.df = None
@@ -112,7 +354,7 @@ class PopulatePatternTask(QgsTask):
             if iface:
                 iface.messageBar().pushMessage("dbpRisk 2.0",
                                                f"Failed to load Excel: {self.error}",
-                                               level=Qgis.Critical, duration=5)
+                                               level=Qgis.MessageLevel.Critical, duration=5)
             return
 
         try:
@@ -122,7 +364,7 @@ class PopulatePatternTask(QgsTask):
                 if iface:
                     iface.messageBar().pushMessage("dbpRisk 2.0",
                                                    "Excel missing required columns: parameter or sensorlocation",
-                                                   level=Qgis.Warning, duration=5)
+                                                   level=Qgis.MessageLevel.Warning, duration=5)
                 return
 
             combo = self.plugin.dockwidget.multiplication_pattern_excel
@@ -145,15 +387,19 @@ class PopulatePatternTask(QgsTask):
                 combo.blockSignals(False)
                 sensor_combo.blockSignals(False)
 
+            self.plugin._set_sensor_data_ready(True)
             if iface:
-                iface.messageBar().pushMessage("dbpRisk 2.0",
-                                               f"Loaded {len(df)} rows from {os.path.basename(self.file_path)}",
-                                               level=Qgis.Info, duration=5)
+                text = f"Loaded {len(df)} rows from {os.path.basename(self.file_path)}"
+                if not getattr(self.plugin, "_models_loaded", False):
+                    # Scenario Builder and Run also need the models
+                    text += ". Now press Load Models to build the scenario."
+                iface.messageBar().pushMessage("dbpRisk 2.0", text,
+                                               level=Qgis.MessageLevel.Info, duration=8)
         except Exception as e:
             if iface:
                 iface.messageBar().pushMessage("dbpRisk 2.0",
                                                f"Error updating UI: {e}",
-                                               level=Qgis.Critical, duration=5)
+                                               level=Qgis.MessageLevel.Critical, duration=5)
 
 
 class dbpSimulator:
@@ -171,6 +417,9 @@ class dbpSimulator:
         # Initialize
         self.imported_excel_file = None
         self.import_excel_file_flag = False
+        # Scenario Builder and Run stay disabled until a model is loaded and Load Data succeeded
+        self._models_loaded = False
+        self._sensor_data_ready = False
         self.dock_plots = None
         self.species_names_function = None
         self.node_id = None
@@ -208,12 +457,25 @@ class dbpSimulator:
         self.iface = iface
         self.model_file_path = None
         self.prev_plot_species_unc_state = False
+        self.results_species_units = {}  # unit overrides of the last results, e.g. {'C_SRA': 'ABS/M'}
+        self._pending_species_units = {}
+        self._map_column = None  # column currently shown on the map ("Show on map")
+        # what the shown results were made with (Results Explorer options follow these)
+        self.results_sensor_data = False   # sensor data loaded for that run
+        self.results_models = None         # (network model, reaction model) of that run
+        self._measured_fcl_wanted = True   # "Measured FCL" choice, kept while it is locked
+        # map classification set in the pop-up next to "Show on map"
+        self.map_mode_id = DEFAULT_MAP_MODE
+        self.map_n_classes = DEFAULT_MAP_CLASSES
+
+        self.imported_excel_1 = None
+        self.imported_excel_2 = None
 
         # initialize plugin directory
         self.plugin_dir = os.path.dirname(__file__)
 
         # initialize locale
-        locale = QSettings().value('locale/userLocale')[0:2]
+        locale = (QSettings().value('locale/userLocale') or 'en')[0:2]
         locale_path = os.path.join(
             self.plugin_dir,
             'i18n',
@@ -292,7 +554,7 @@ class dbpSimulator:
         :rtype: QAction
         """
 
-        icon = QIcon(icon_path)
+        icon = QIcon(icon_path) if icon_path else QIcon()
         action = QAction(icon, text, parent)
         action.triggered.connect(callback)
         action.setEnabled(enabled_flag)
@@ -326,38 +588,43 @@ class dbpSimulator:
         """Create the menu entries and toolbar icons inside the QGIS GUI."""
         self.main_window = self.iface.mainWindow()
         icon_path = os.path.join(self.plugin_dir, 'images', 'dbp.png')
-        self.add_action(
+        self.main_action = self.add_action(
             icon_path,
             text=self.tr(u'dbpRisk 2.0'),
             callback=self.run,
             parent=self.iface.mainWindow())
+        self.main_action.setCheckable(True)
 
         self.hide_btn = self.add_action(
-            icon_path=None,
+            icon_path=os.path.join(self.plugin_dir, 'images', 'theme', 'panels.svg'),
             text=self.tr(u'Hide/Show panels and toolbars'),
             callback=self.hide_show_pantool,
             parent=self.iface.mainWindow())
+        # the text says what a click will do; toggled also follows setChecked() from code
+        self.hide_btn.toggled.connect(self._update_hide_btn_text)
+        self._update_hide_btn_text(self.hide_btn.isChecked())
 
         self.original_toolbar_states = {}
         self.original_panel_states = {}
 
-        # Toolbars to keep visible (exact names)
         self.toolbars_to_keep = {
-            'mAttributesToolBar',
-            'mMapNavToolBar',
-            'mFileToolBar',
-            'mSelectionToolBar', 'Layers',
-            'QRestart', 'mPluginToolBar', 'dbpsimulator_dockwidget', 'dbpRisk 2.0'
+            'mFileToolBar', 'mMapNavToolBar', 'mAttributesToolBar', 'mSelectionToolBar',
+            'QRestart', 'dbpsimulator_dockwidget', 'dbpRisk 2.0'
         }
+        self.original_toolbar_movable = {}
+        self._saved_main_window_qss = None
+        self._focus_active = False
+        self._layers_panel_area = None
         # -------------------  Toolbar 'Help' -------------------
         # Create ToolButton
         help_button = QToolButton()
+        help_button.setObjectName("dbpHelpButton")
         help_button.setText("Help")
-        help_button.setPopupMode(QToolButton.MenuButtonPopup)  # Icon and arrow act separately
-        help_button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        help_button.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)  # Icon and arrow act separately
+        help_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
 
         # Help icon
-        help_icon = QIcon(os.path.join(self.plugin_dir, 'images', 'help.svg'))
+        help_icon = QIcon(os.path.join(self.plugin_dir, 'images', 'theme', 'help.svg'))
         help_button.setIcon(help_icon)
 
         help_menu = QMenu(help_button)
@@ -368,7 +635,7 @@ class dbpSimulator:
         help_menu.addAction(action_help)
 
         # Action 3 - About
-        action_about = QAction(QIcon(os.path.join(self.plugin_dir, 'images', 'about.png')), "About",
+        action_about = QAction(QIcon(os.path.join(self.plugin_dir, 'images', 'theme', 'about.svg')), "About",
                                self.iface.mainWindow())
         action_about.triggered.connect(self.show_about)
         help_menu.addAction(action_about)
@@ -379,10 +646,57 @@ class dbpSimulator:
         # Default action
         help_button.clicked.connect(self.show_manual)
 
+        self._restart_filter = _ConfirmClickFilter(
+            "Restart QGIS",
+            "Do you want to restart QGIS?\n\nAny unsaved changes to the current project will be lost.",
+            self.iface.mainWindow())
+        QTimer.singleShot(0, self._install_restart_confirmation)
+
+        self._close_watcher = _CloseWatcher(self._restore_layout_before_quit, self.main_window)
+        self.main_window.installEventFilter(self._close_watcher)
+        try:
+            self.iface.initializationCompleted.connect(self._install_restart_confirmation)
+        except Exception:
+            logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
+
         self.toolbar.addWidget(help_button)
+
+    def _restore_layout_before_quit(self):
+        if getattr(self, '_focus_active', False):
+            self.restore_toolbars_and_panels()
+            try:
+                self.hide_btn.setChecked(False)
+            except Exception:
+                logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
+
+    def _install_restart_confirmation(self):
+        try:
+            for toolbar in self.main_window.findChildren(QToolBar):
+                if toolbar.objectName() != 'QRestart':
+                    continue
+                for action in toolbar.actions():
+                    button = toolbar.widgetForAction(action)
+                    if isinstance(button, QToolButton) and not button.property('dbpConfirmRestart'):
+                        button.installEventFilter(self._restart_filter)
+                        button.setProperty('dbpConfirmRestart', True)
+        except Exception:
+            logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
 
     def update_plugin_dbp(self):
         self.show_message("Update", "Update functionality not implemented.", button="OK", icon="Info")
+
+    def _update_hide_btn_text(self, checked):
+        if checked:
+            text = "Show all QGIS toolbars and panels"
+            tip = ("Focus mode is on: only the dbpRisk panel and the main toolbars are shown.\n"
+                   "Click to bring back all QGIS toolbars, panels and the default QGIS look.")
+        else:
+            text = "Focus mode: hide other QGIS toolbars and panels"
+            tip = ("Click to hide the QGIS toolbars and panels that dbpRisk does not need\n"
+                   "and show the main toolbars in one clean row.")
+        self.hide_btn.setText(text)
+        self.hide_btn.setToolTip(tip)
+        self.hide_btn.setStatusTip(text)
 
     def hide_show_pantool(self):
         if self.hide_btn.isChecked():
@@ -390,31 +704,114 @@ class dbpSimulator:
         else:
             self.restore_toolbars_and_panels()
 
+    def _main_toolbars(self):
+        return [tb for tb in self.main_window.findChildren(QToolBar)
+                if tb.parentWidget() == self.main_window]
+
     def hide_toolbars_and_panels(self):
 
-        # Hide all toolbars unless in keep list OR contains 'dbpRisk'
-        for toolbar in self.main_window.findChildren(QToolBar):
+        record = not self._focus_active
+        if record:
+            self.original_toolbar_states = {}
+            self.original_panel_states = {}
+            try:
+                self._saved_window_state = self.main_window.saveState()
+            except Exception:
+                self._saved_window_state = None
+        self._focus_active = True
+
+        kept = []
+        for toolbar in self._main_toolbars():
             name = toolbar.objectName()
-            self.original_toolbar_states[name] = toolbar.isVisible()
+            if record:
+                self.original_toolbar_states[name] = toolbar.isVisible()
 
             if name in self.toolbars_to_keep or 'dbp' in name:
+                self.original_toolbar_movable.setdefault(name, toolbar.isMovable())
+                toolbar.setMovable(False)
+                toolbar.show()  # may have been saved as hidden by an earlier session
+                kept.append(toolbar)
                 continue
             toolbar.hide()
+
+        self._toolbars_in_one_row(kept)
+        self._apply_browser_toolbar_style()
 
         # Hide all panels unless their name contains 'dbpRisk'
         for panel in self.main_window.findChildren(QDockWidget):
             if panel.objectName() == 'dbpsimulator_dockwidget':
                 self.dbp_panel = panel
             name = panel.objectName()
-            self.original_panel_states[name] = panel.isVisible()
-
             if 'dbp' in name:
                 continue
+            if record:
+                self.original_panel_states[name] = panel.isVisible()
             panel.hide()
 
+    def _toolbars_in_one_row(self, toolbars):
+        order = ['mFileToolBar', 'mMapNavToolBar', 'mAttributesToolBar', 'mSelectionToolBar', 'dbpRisk 2.0',
+                 'QRestart']
+
+        def rank(tb):
+            name = tb.objectName()
+            return order.index(name) if name in order else len(order)
+
+        try:
+            for toolbar in sorted(toolbars, key=rank):
+                # addToolBar() on a toolbar that is already in the window moves it to the end of the
+                # last top row; every other toolbar is hidden, so they all end up on one row
+                self.main_window.addToolBar(Qt.ToolBarArea.TopToolBarArea, toolbar)
+                if self.main_window.toolBarBreak(toolbar):
+                    self.main_window.removeToolBarBreak(toolbar)
+                toolbar.show()
+        except Exception:
+            logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
+
+    def _restore_window_layout(self):
+        state = getattr(self, '_saved_window_state', None)
+        self._saved_window_state = None
+        if state is None:
+            return
+        # restoreState also covers dock widgets: keep the dbpRisk panels as they are now
+        dbp_docks = {dock: dock.isVisible() for dock in self.main_window.findChildren(QDockWidget)
+                     if 'dbp' in dock.objectName()}
+        try:
+            self.main_window.restoreState(state)
+        except Exception:
+            logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
+        for dock, visible in dbp_docks.items():
+            try:
+                dock.setVisible(visible)
+            except Exception:
+                logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
+
+    def _apply_browser_toolbar_style(self):
+        try:
+            from . import ui_theme
+            if not ui_theme.ENABLED:
+                return
+            if self._saved_main_window_qss is None:
+                self._saved_main_window_qss = self.main_window.styleSheet()
+            self.main_window.setStyleSheet(self._saved_main_window_qss + "\n" + ui_theme.toolbar_style_sheet())
+        except Exception:
+            logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
+
+    def _restore_toolbar_style(self):
+        if self._saved_main_window_qss is not None:
+            try:
+                self.main_window.setStyleSheet(self._saved_main_window_qss)
+            except Exception:
+                logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
+            self._saved_main_window_qss = None
+
     def restore_toolbars_and_panels(self):
-        for toolbar in self.main_window.findChildren(QToolBar):
+        self._restore_toolbar_style()
+        self._focus_active = False
+        self._restore_window_layout()
+        for toolbar in self._main_toolbars():
             name = toolbar.objectName()
+            if name in self.original_toolbar_movable:
+                toolbar.setMovable(self.original_toolbar_movable.pop(name))
             if name in self.original_toolbar_states:
                 toolbar.setVisible(self.original_toolbar_states[name])
 
@@ -449,11 +846,98 @@ class dbpSimulator:
         # self.dockwidget = None
 
         self.pluginIsActive = False
+        self._leave_focus_mode()
+
+    def _leave_focus_mode(self):
+        """Close the plot panel and restore toolbars, panels and the Layers panel position."""
+        try:
+            if self.dock_plots is not None:
+                self.dock_plots.close()
+        except Exception:
+            logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
+        try:
+            layers = getattr(self, 'layers_panel', None)
+            if layers is not None and self._layers_panel_area is not None:
+                self.main_window.addDockWidget(self._layers_panel_area, layers)
+            self._layers_panel_area = None
+        except Exception:
+            logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
+        try:
+            if self._focus_active:
+                self.restore_toolbars_and_panels()
+            self.hide_btn.setChecked(False)
+        except Exception:
+            logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
+        try:
+            self.main_action.setChecked(False)
+        except Exception:
+            logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
+
+    def _restore_cwd(self):
+        """Leave the plugin folder as QGIS' current directory (run_app changed it): Windows cannot
+        delete a folder that is a process' current directory, so uninstalling the plugin failed."""
+        saved = getattr(self, "_saved_cwd", None)
+        self._saved_cwd = None
+        try:
+            here = os.path.normcase(os.path.abspath(os.getcwd()))
+            plugin = os.path.normcase(os.path.abspath(os.path.dirname(self.plugin_dir)))
+            if here == plugin or here.startswith(plugin + os.sep):
+                os.chdir(saved if saved and os.path.isdir(saved) else os.path.expanduser("~"))
+        except OSError:
+            logging.getLogger("dbpRisk").debug("Could not restore the working directory", exc_info=True)
+
+    def _release_plugin_files(self):
+        """Close what QGIS keeps open inside the plugin folder (Windows locks open shapefiles, so
+        uninstall / update could not delete them). The project that load_models() opens is a temporary
+        copy in data/tmp_data: that one is closed. In any other project only the layers whose files
+        are in the plugin folder are removed, so the user's own project and layers are kept."""
+        plugin_root = os.path.normcase(os.path.abspath(os.path.dirname(self.plugin_dir)))
+
+        def inside(path):
+            if not path:
+                return False
+            path = os.path.normcase(os.path.abspath(path))
+            return path == plugin_root or path.startswith(plugin_root + os.sep)
+
+        project = QgsProject.instance()
+        try:
+            if inside(project.fileName()):
+                project.clear()
+                return
+            ours = [layer.id() for layer in project.mapLayers().values()
+                    if inside(layer.source().split("|")[0].split("?")[0])]
+            if ours:
+                project.removeMapLayers(ours)
+        except Exception:
+            logging.getLogger("dbpRisk").warning("Could not close the dbpRisk layers", exc_info=True)
 
     def unload(self):
         """Removes the plugin menu item and icon from QGIS GUI."""
+        self._restore_cwd()
+        self._release_plugin_files()
 
         # print "** UNLOAD dbpSimulator"
+
+        try:
+            self.main_window.removeEventFilter(self._close_watcher)
+        except Exception:
+            logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
+
+        # stop asking for confirmation on the restart button
+        try:
+            for toolbar in self.main_window.findChildren(QToolBar):
+                for button in toolbar.findChildren(QToolButton):
+                    if button.property('dbpConfirmRestart'):
+                        button.removeEventFilter(self._restart_filter)
+                        button.setProperty('dbpConfirmRestart', False)
+        except Exception:
+            logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
+
+        try:
+            if self.hide_btn.isChecked():
+                self.restore_toolbars_and_panels()
+        except Exception:
+            logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
 
         for action in self.actions:
             self.iface.removePluginMenu(
@@ -462,8 +946,22 @@ class dbpSimulator:
             self.iface.removeToolBarIcon(action)
         if self.dockwidget:
             self.dockwidget.close()
-        # remove the toolbar
-        del self.toolbar
+        # remove the dbpRisk toolbar (its buttons and the Help menu) from the QGIS window:
+        # 'del self.toolbar' alone only dropped the Python name and the toolbar stayed after uninstall
+        toolbar = getattr(self, "toolbar", None)
+        if toolbar is not None:
+            try:
+                self.iface.mainWindow().removeToolBar(toolbar)
+                toolbar.deleteLater()
+            except RuntimeError:
+                logging.getLogger("dbpRisk").debug("Toolbar already deleted", exc_info=True)
+            self.toolbar = None
+        for action in self.actions:
+            try:
+                action.deleteLater()  # parented to the QGIS main window, so they would stay alive
+            except RuntimeError:
+                logging.getLogger("dbpRisk").debug("Action already deleted", exc_info=True)
+        self.actions = []
 
     def load_models(self):
         if self.model_file_path:
@@ -477,8 +975,8 @@ class dbpSimulator:
             project_path_tmp = os.path.join(self.plugin_dir, "data", "tmp_data",
                                             f'dbpSimulator_{self.model_prefix}.qgz')
 
-            # If project doesn't exist, create it
-            if not os.path.exists(project_path):
+            _repair_project_sources(project_path, self._shapefile_dir())
+            if not os.path.exists(project_path) or not _project_sources_exist(project_path):
                 # Run plugin to import layers (assumes it adds them to the project)
                 ImpEpanet(self.iface).run([self.model_file_path])
 
@@ -524,9 +1022,15 @@ class dbpSimulator:
         os.makedirs(tmp_folder, exist_ok=True)
         project_path_tmp = os.path.join(tmp_folder, f'dbpSimulator_{self.model_prefix}.qgz')
 
+        # Fix layer paths that point to another computer before QGIS asks for them
+        if _repair_project_sources(project_path, self._shapefile_dir()):
+            self.iface.messageBar().pushMessage(
+                "dbpRisk 2.0", f"Layer paths of {os.path.basename(project_path)} were updated to "
+                               f"data/network_models/_shapefiles_.", level=Qgis.MessageLevel.Info, duration=4)
         copyfile(project_path, project_path_tmp)
         project = QgsProject.instance()
         project.read(project_path_tmp)
+        self._map_column = None  # the reloaded junctions layer has no result joined yet
 
         # Load EPANET network model and MSX reaction model
         self.G = epanet(self.network_model)
@@ -581,20 +1085,29 @@ class dbpSimulator:
                 self.reservoirs_layer = QgsProject.instance().mapLayersByName(f'{self.model_prefix}_reservoirs')[0]
                 self.tanks_layer = QgsProject.instance().mapLayersByName(f'{self.model_prefix}_tanks')[0]
                 self.iface.setActiveLayer(self.junctions_layer)
-            except Exception as e:
-                QgsMessageLog.logMessage(f"Could not set active layer: {e}", "dbpRisk", Qgis.Warning)
+            except Exception:
+                logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
         finally:
             message = f'Models loaded successfully!'
-            level = 3  # Qgis.Success
+            level = Qgis.MessageLevel.Success
             self.iface.messageBar().pushMessage("dbpRisk 2.0", message, level, duration=4)
 
             # Enable selection
             self.iface.actionSelect().trigger()
 
             # Insert custom search widget
-            junctions_layer = self.junctions_layer
-            canvas = self.iface.mapCanvas()
-            self.set_custom_widgets(junctions_layer, canvas)
+            junctions_layer = getattr(self, 'junctions_layer', None)
+            if junctions_layer is None or not junctions_layer.isValid() or junctions_layer.featureCount() == 0:
+                self.iface.messageBar().clearWidgets()
+                self.iface.messageBar().pushMessage(
+                    "dbpRisk 2.0",
+                    f"The network layers of '{self.model_prefix}' could not be loaded (no junctions found). "
+                    f"Check that the shapefiles in data/network_models/_shapefiles_ exist, "
+                    f"or delete data/project_data/dbpSimulator_{self.model_prefix}.qgz to re-import the model.",
+                    level=Qgis.MessageLevel.Warning, duration=0)
+            else:
+                canvas = self.iface.mapCanvas()
+                self.set_custom_widgets(junctions_layer, canvas)
 
         self.msx_units = self.G.getMSXSpeciesUnits()
         self.msx_rate_unit = self.G.getMSXRateUnits()
@@ -616,41 +1129,70 @@ class dbpSimulator:
         self.dockwidget.scenario_table.setEnabled(True)
         self.dockwidget.import_scenario.setEnabled(True)
         self.gb = getattr(self.dockwidget, "groupBox_3", None)
-        #gb.setEnabled(False)
+        self._models_loaded = True
+        self._loaded_model_names = self._selected_model_names()
+        self._update_data_gate()
         # self.dockwidget.export_scenario.setEnabled(True)
         self.dockwidget.data_manager.setEnabled(True)
         # self.dockwidget.import_node_injection.setEnabled(True)
 
         self.G.unloadMSX()
 
+    def _lock_results_of_other_models(self):
+        if getattr(self, "results", None) is None or not getattr(self, "results_models", None):
+            return
+        same = tuple(self.results_models) == (self.network_model, self.reaction_model)
+        self.dockwidget.results_group.setEnabled(same)
+        if same:
+            self.refresh_results_options()
+        else:
+            self.dockwidget.results_group.setToolTip(
+                "These results are from another network / reaction model: run the simulation again.")
+            self.iface.messageBar().pushMessage(
+                "dbpRisk 2.0", "Results Explorer locked: the results are from another network / reaction "
+                               "model. Run the simulation to explore this one.",
+                level=Qgis.MessageLevel.Info, duration=6)
+            return
+        self.dockwidget.results_group.setToolTip("")
+
     def set_custom_widgets(self, layer, canvas):
         from .custom_widgets.search_widget import SearchWidget
-        # from .app.custom_widgets.selection_tool import SelectionTool
 
         widget_1 = self.dockwidget.injection_search_widget
         widget_2 = self.dockwidget.init_conc_search_widget
-        # remove old placeholder widget if needed
+
+        for old in (getattr(self, 'search_widget_inj', None), getattr(self, 'search_widget_init_conc', None)):
+            if old is not None:
+                try:
+                    old.hide()
+                    old.setParent(None)
+                    old.deleteLater()
+                except Exception:
+                    logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
+
         layout_1 = widget_1.layout()
         layout_2 = widget_2.layout()
         if layout_1 is not None:
-            QWidget().setLayout(layout_1)  # clears old layout if exists
+            QWidget().setLayout(layout_1)
         if layout_2 is not None:
-            QWidget().setLayout(layout_2)  # clears old layout if exists
+            QWidget().setLayout(layout_2)
 
-        # Create custom widget
         self.search_widget_inj = SearchWidget(layer_name=layer.name(), canvas=canvas)
         self.search_widget_init_conc = SearchWidget(layer_name=layer.name(), canvas=canvas)
 
-        # replace the placeholder with the custom widget
-        dock_layout = QVBoxLayout(self.dockwidget.injection_search_widget)
-        dock_layout.setContentsMargins(0, 0, 0, 0)
-        dock_layout.addWidget(self.search_widget_inj)
-
-        dock_layout = QVBoxLayout(self.dockwidget.init_conc_search_widget)
-        dock_layout.setContentsMargins(0, 0, 0, 0)
-        dock_layout.addWidget(self.search_widget_init_conc)
+        for holder, search in ((widget_1, self.search_widget_inj), (widget_2, self.search_widget_init_conc)):
+            holder.setText("")
+            holder.setPlaceholderText("")
+            holder.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            holder.setStyleSheet("QLineEdit { border: none; background: transparent; "
+                                 "background-image: none; padding: 0; }")
+            dock_layout = QVBoxLayout(holder)
+            dock_layout.setContentsMargins(0, 0, 0, 0)
+            dock_layout.setSpacing(0)
+            dock_layout.addWidget(search)
 
     def update_initial_label(self, lbl_widget, species, label):
+        
         try:
             tmp = self.msx_species.index(species)
         except:
@@ -673,25 +1215,85 @@ class dbpSimulator:
         elif index_type.startswith('Flow'):
             lbl_widget.setText(f'{label} Value ({unit}/L):')
 
-    def import_excel_file(self, lbl_browse):
-        # Set initial directory to "ts_data" folder
+    def import_excel_file(self, lbl_browse, id):
         default_dir = os.path.join(self.plugin_dir, "data", "ts_data")
-        options = QFileDialog.Options()
+        if id == 2 or id == 3:
+            default_dir = os.path.join(self.plugin_dir, "data", "tmp_data")
 
+        file_filter = "Excel Files (*.xlsx *.xlsm)" if id in (2, 3) else "Excel Files (*.xls *.xlsx)"
         fileName, _ = QFileDialog.getOpenFileName(
             None,
             "Select Excel File",
-            default_dir,  # Start browsing here
-            "Excel Files (*.xls *.xlsx)",
-            options=options
+            default_dir,
+            file_filter
         )
 
-        if fileName:
-            self.imported_excel_file = fileName
-            lbl_browse.setText(fileName)
+        # Cancel pressed -> clear/reset this slot
+        if not fileName or not fileName.strip():
+            if id == 2:
+                self.imported_excel_1 = None
+            elif id == 3:
+                self.imported_excel_2 = None
 
-            # Read unique values from sensors data column 'ParameterName'
+            lbl_browse.setText("")
+            return
+
+        # Valid selection. Only the Mechanistic Model browse (id 0) sets the sensor data file;
+        # the Public Health tab (id 2 / 3) has its own slots and must not replace it.
+        if id == 0:
+            self.imported_excel_file = fileName
             self.import_excel_file_flag = False
+            self._set_sensor_data_ready(False)  # a new file: press Load Data again
+
+        if id == 2:
+            self.imported_excel_1 = fileName
+        elif id == 3:
+            self.imported_excel_2 = fileName
+
+        lbl_browse.setText(fileName)
+
+    def import_inp_file(self, lbl_browse):
+
+        default_dir = os.path.join(self.plugin_dir, "data", "network_models")
+
+        fileName, _ = QFileDialog.getOpenFileName(
+            None,
+            "Select INP File",
+            default_dir,
+            "INP Files (*.inp);;All Files (*)"
+        )
+
+        # Cancel pressed -> clear/reset
+        if not fileName or not fileName.strip():
+            self.imported_inp_tab2 = None
+            lbl_browse.setText("")
+            return
+
+        # Valid selection
+        self.imported_inp_tab2 = fileName
+        lbl_browse.setText(fileName)
+
+
+    def _node_layers(self):
+        layers = []
+        for name in ('junctions_layer', 'reservoirs_layer', 'tanks_layer'):
+            lyr = getattr(self, name, None)
+            try:
+                if lyr is not None and lyr.isValid():
+                    layers.append(lyr)
+            except RuntimeError:  # layer of a project that was closed
+                pass
+        return layers
+
+    def _selected_node_ids(self):
+        ids, seen = [], set()
+        for lyr in self._node_layers():
+            for feature in lyr.selectedFeatures():
+                nid = str(feature['id'])
+                if nid and nid not in seen:
+                    seen.add(nid)
+                    ids.append(nid)
+        return ids
 
     def valid_node_ids(self) -> set:
         """Return node IDs available in the loaded model (EPANET/MSX), fallback to layer features."""
@@ -702,8 +1304,8 @@ class dbpSimulator:
                 if isinstance(ids, tuple) and len(ids) == 2:
                     ids = ids[1]
                 return set(map(str, ids))
-        except Exception as e:
-            QgsMessageLog.logMessage(f"Could not read node IDs from model: {e}", "dbpRisk", Qgis.Warning)
+        except Exception:
+            logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
 
         out = set()
         for lyr in (
@@ -751,7 +1353,7 @@ class dbpSimulator:
             preview = ", ".join(skipped[:10]) + (" ..." if len(skipped) > 10 else "")
             self.iface.messageBar().pushMessage("dbpRisk 2.0",
                                                 f"Skipped {len(skipped)} node(s) not in reaction model: {preview}",
-                                                level=1, duration=5)
+                                                level=Qgis.MessageLevel.Warning, duration=5)
 
     def filter_scenario_table(self, text):
         table = self.dockwidget.scenario_table
@@ -967,13 +1569,11 @@ class dbpSimulator:
             base_name = os.path.splitext(os.path.basename(self.imported_excel_file))[0]
             default_name = f"scenario_{base_name}"
 
-        options = QFileDialog.Options()
         file_path, _ = QFileDialog.getSaveFileName(
             self.dockwidget,
             "Save Scenarios",
             os.path.join(default_dir, f"{default_name}.csv"),
-            "CSV Files (*.csv);;All Files (*)",
-            options=options
+            "CSV Files (*.csv);;All Files (*)"
         )
 
         # If the user selects a file, proceed with saving
@@ -1005,24 +1605,129 @@ class dbpSimulator:
                 print(f"Error saving CSV: {e}")
                 self.show_message("Error", "An error occurred while saving the scenario.", button="OK",
                                   icon='Warning')
+                
+    def _shapefile_dir(self):
+        return os.path.join(self.plugin_dir, "data", "network_models", "_shapefiles_")
+
+    def _default_sensor_data_file(self):
+        ts_dir = os.path.join(self.plugin_dir, 'data', 'ts_data')
+        preferred = os.path.join(ts_dir, 'CY_DBP data.xlsx')
+        if os.path.isfile(preferred):
+            return preferred
+        try:
+            files = sorted(f for f in os.listdir(ts_dir)
+                           if f.lower().endswith(('.xlsx', '.xls')) and not f.startswith('~$'))
+        except OSError:
+            files = []
+        return os.path.join(ts_dir, files[0]) if files else None
+
+    def _active_sensor_data_path(self):
+        if self.dockwidget is not None and self.dockwidget.radio_api.isChecked():
+            return getattr(self, "importedexcelfile", None)
+        return self.imported_excel_file
+
+    def _loaded_sensor_data_path(self):
+        if self.dockwidget is not None and self.dockwidget.radio_api.isChecked():
+            path = getattr(self, "importedexcelfile", None)
+        else:
+            path = self.imported_excel_file if self.import_excel_file_flag else None
+        return path if path and os.path.isfile(path) else None
+
+    def _sensor_data_patterns(self):
+        used = []
+        for i, pattern in enumerate(self.multiplication_pattern_list):
+            if self.scenario_input_type_list[i] != 1 or not pattern or str(pattern).strip().lower() == "none":
+                continue
+            location = str(self.multiplication_sensor_location_list[i] or "").strip()
+            label = f"{str(pattern).strip()}({location})"
+            if label not in used:
+                used.append(label)
+        return used
+
+    def _read_sensor_df(self, excel_path):
+        mtime = os.path.getmtime(excel_path)
+        cache = getattr(self, "_sensor_df_cache", None)
+        if cache and cache[0] == excel_path and cache[1] == mtime:
+            return cache[2]
+        df = pd.read_excel(excel_path)
+        df.columns = [str(c).strip().lower() for c in df.columns]
+        for col in ("parameter", "sensorlocation"):
+            if col in df.columns:
+                df[col] = df[col].astype(str).str.strip()
+        self._sensor_df_cache = (excel_path, mtime, df)
+        return df
+
+    def validate_pattern_sensorlocation_pair(self, pattern_name, sensor_location, excel_path=None):
+        """
+        Validate that the exact parameter + sensorlocation pair exists
+        in the imported Excel file. Returns (is_valid, message).
+        """
+        try:
+            if excel_path is None:
+                excel_path = self._active_sensor_data_path()
+
+            if not excel_path or not os.path.exists(excel_path):
+                return False, "No sensor data loaded yet (Import Data in the Mechanistic Model tab)."
+
+            df = self._read_sensor_df(excel_path)
+
+            if "parameter" not in df.columns or "sensorlocation" not in df.columns:
+                return False, "Excel file must contain 'parameter' and 'sensorlocation' columns."
+
+            pattern_name = str(pattern_name).strip()
+            sensor_location = str(sensor_location or "").strip()
+            match = df[
+                (df["parameter"] == pattern_name) &
+                (df["sensorlocation"] == sensor_location)
+            ]
+
+            if match.empty:
+                available = sorted(df.loc[df["sensorlocation"] == sensor_location, "parameter"].unique())
+                msg = f"{pattern_name}({sensor_location}): no '{pattern_name}' data at '{sensor_location}'"
+                if available:
+                    msg += f" (available there: {', '.join(available)})"
+                else:
+                    msg += " (this sensor location is not in the data)"
+                return False, msg
+
+            return True, ""
+
+        except Exception as e:
+            return False, f"Error validating Excel data: {e}"
+
+    def _missing_pattern_pairs(self, excel_path):
+        problems = []
+        seen = set()
+        for i, pattern in enumerate(self.multiplication_pattern_list):
+            if self.scenario_input_type_list[i] != 1 or not pattern or str(pattern).lower() == "none":
+                continue
+            location = self.multiplication_sensor_location_list[i]
+            key = (str(pattern).strip(), str(location or "").strip())
+            if key in seen:
+                continue
+            seen.add(key)
+            ok, msg = self.validate_pattern_sensorlocation_pair(key[0], key[1], excel_path)
+            if not ok:
+                problems.append(msg)
+        return problems
 
     def show_message(self, title, msg, button, icon):
         msgBox = QMessageBox()
         if icon == 'Warning':
-            msgBox.setIcon(QMessageBox.Warning)
+            msgBox.setIcon(QMessageBox.Icon.Warning)
         if icon == 'Info':
-            msgBox.setIcon(QMessageBox.Information)
+            msgBox.setIcon(QMessageBox.Icon.Information)
         msgBox.setWindowTitle(title)
         msgBox.setText(msg)
-        msgBox.setStandardButtons(QMessageBox.Ok)
+        msgBox.setStandardButtons(QMessageBox.StandardButton.Ok)
         font = QFont()
         font.setPointSize(9)
         msgBox.setFont(font)
-        msgBox.setWindowFlags(Qt.CustomizeWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowCloseButtonHint)
-        buttonY = msgBox.button(QMessageBox.Ok)
+        msgBox.setWindowFlags(Qt.WindowType.CustomizeWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.WindowCloseButtonHint)
+        buttonY = msgBox.button(QMessageBox.StandardButton.Ok)
         buttonY.setText(button)
         buttonY.setFont(font)
-        msgBox.exec_()
+        msgBox.exec()
 
     def load_scenarios_from_csv(self):
         """
@@ -1030,14 +1735,11 @@ class dbpSimulator:
         """
         # Set default folder to scenarios_data directory
         default_dir = os.path.join(self.plugin_dir, "data", "scenarios_data")
-        options = QFileDialog.Options()
-
         file_path, _ = QFileDialog.getOpenFileName(
             self.dockwidget,
             "Open Scenarios CSV",
             default_dir,
-            "CSV Files (*.csv);;All Files (*)",
-            options=options
+            "CSV Files (*.csv);;All Files (*)"
         )
 
         # If the user selects a file, proceed with loading
@@ -1051,6 +1753,7 @@ class dbpSimulator:
                     self.dockwidget.scenario_table.setRowCount(0)  # Clear existing rows
                     self.dockwidget.scenario_table.setColumnCount(0)  # Clear existing columns
 
+                    warning_already_shown = False
                     # Read the rows from the CSV and add them to the QTableWidget
                     for row_data in reader:
                         if row_data:  # Ensure the row isn't empty
@@ -1102,6 +1805,7 @@ class dbpSimulator:
         self.msx_uncertainty_list.clear()
 
         # Parse each row and update lists
+        pattern_warnings = []
         row_count = self.dockwidget.scenario_table.rowCount()
         for row in range(row_count):
             item_text = self.dockwidget.scenario_table.item(row, 0).text()
@@ -1135,10 +1839,22 @@ class dbpSimulator:
                     if pattern_full.lower() == "none":
                         # Option 1: Explicit None
                         pass
+
                     elif "(" in pattern_full and pattern_full.endswith(")"):
-                        # Option 1: multiplication_pattern_excel(sensor_location)
-                        multiplication_pattern = pattern_full.split("(")[0].strip()
-                        multiplication_sensor_location = pattern_full.split("(")[1].rstrip(")").strip()
+                        # Format: parameter(sensorlocation)
+                        multiplication_pattern = pattern_full.split("(", 1)[0].strip()
+                        multiplication_sensor_location = pattern_full.split("(", 1)[1].rstrip(")").strip()
+
+                        data_path = self._loaded_sensor_data_path()
+                        if data_path:
+                            is_valid, reason = self.validate_pattern_sensorlocation_pair(
+                                multiplication_pattern,
+                                multiplication_sensor_location,
+                                data_path
+                            )
+                            if not is_valid:
+                                pattern_warnings.append(reason)
+
                     else:
                         # Option 3: custom_pattern_file
                         custom_pattern_file_path = os.path.join(
@@ -1148,7 +1864,8 @@ class dbpSimulator:
                     injection_rate = float(item_text.split("Injection Rate:")[1].split(",")[0].strip())
                     msx_uncertainty = float(item_text.split("Uncertainty (%):")[1].strip())
 
-                except (ValueError, IndexError):
+                except Exception:
+                    logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
                     continue
 
             elif "Initial Concentration" in item_text:
@@ -1158,7 +1875,8 @@ class dbpSimulator:
                     species = item_text.split("Species:")[1].split(",")[0].strip()
                     initial_conc = float(item_text.split("Initial Concentration:")[1].split(",")[0].strip())
                     msx_uncertainty = float(item_text.split("Uncertainty (%):")[1].strip())
-                except (ValueError, IndexError):
+                except Exception:
+                    logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
                     continue
 
             elif "Chemical Parameter" in item_text:
@@ -1167,21 +1885,24 @@ class dbpSimulator:
                     chemical_param = item_text.split("Chemical Parameter:")[1].split(",")[0].strip()
                     chemical_value = float(item_text.split("Value:")[1].split(",")[0].strip())
                     msx_uncertainty = float(item_text.split("Uncertainty (%):")[1].strip())
-                except (ValueError, IndexError):
+                except Exception:
+                    logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
                     continue
 
             elif "Demands Uncertainty" in item_text:
                 input_type = 4
                 try:
                     demand_uncertainty = float(item_text.split("Demands Uncertainty (%):")[1].strip())
-                except (ValueError, IndexError):
+                except Exception:
+                    logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
                     continue
 
             elif "Simulation duration" in item_text:
                 try:
                     duration_days = int(item_text.split(":")[-1].strip())
                     self.t_d = duration_days
-                except (ValueError, IndexError):
+                except Exception:
+                    logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
                     continue
 
             # Append to internal lists
@@ -1198,6 +1919,15 @@ class dbpSimulator:
             self.chemical_parameter_value_list.append(chemical_value)
             self.demand_uncertainty_list.append(demand_uncertainty)
             self.msx_uncertainty_list.append(msx_uncertainty)
+
+        if pattern_warnings:
+            unique = list(dict.fromkeys(pattern_warnings))
+            self.show_message(
+                "Warning",
+                "Some scenario patterns are not in the loaded sensor data:\n\n- "
+                + "\n- ".join(unique)
+                + "\n\nFix the scenario (or load matching data) before running.",
+                button="OK", icon='Warning')
 
         self.update_scenario_buttons()
 
@@ -1300,7 +2030,7 @@ class dbpSimulator:
                 preview = ", ".join(skipped[:10]) + (" ..." if len(skipped) > 10 else "")
                 self.iface.messageBar().pushMessage("dbpRisk 2.0",
                                                     f"Skipped {len(skipped)} node(s): {preview}",
-                                                    level=1, duration=5)
+                                                    level=Qgis.MessageLevel.Warning, duration=5)
             self.update_scenario_buttons()
             return
 
@@ -1368,7 +2098,7 @@ class dbpSimulator:
                 preview = ", ".join(skipped[:10]) + (" ..." if len(skipped) > 10 else "")
                 self.iface.messageBar().pushMessage("dbpRisk 2.0",
                                                     f"Skipped {len(skipped)} node(s): {preview}",
-                                                    level=1, duration=5)
+                                                    level=Qgis.MessageLevel.Warning, duration=5)
             self.update_scenario_buttons()
 
             return
@@ -1433,18 +2163,121 @@ class dbpSimulator:
 
         :param column_index: The index of the column to use for symbology.
         """
-        # Check if the field exists in the layer
-        if not self.junctions_layer.fields().indexOf(column_name) >= 0:
+        layer = self.junctions_layer
+        if not layer.fields().indexOf(column_name) >= 0:
             raise ValueError(f"Field '{column_name}' does not exist in the layer.")
 
-        # Create symbol ranges
-        ranges = []
+        mode_id, n_classes = self._map_classification()
+        renderer = None
+        if mode_id != "Thresholds":
+            renderer = self._classified_renderer(layer, column_name, mode_id, n_classes)
+        if renderer is None:
+            renderer = self._threshold_renderer(layer, column_name)
 
-        # Define the ranges for graduated symbology
-        # Example: Three ranges for demonstration purposes
+        layer.setRenderer(renderer)
+        self._map_column = column_name
+        try:
+            self.iface.layerTreeView().refreshLayerSymbology(layer.id())
+        except Exception:
+            logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
+        layer.triggerRepaint()
+
+    def _map_classification(self):
+        mode_id = getattr(self, "map_mode_id", None) or DEFAULT_MAP_MODE
+        n_classes = getattr(self, "map_n_classes", None) or DEFAULT_MAP_CLASSES
+        return mode_id, max(1, int(n_classes))
+
+    @staticmethod
+    def _map_mode_label(mode_id):
+        return dict((m, label) for label, m in MAP_CLASSIFICATION_MODES).get(mode_id, mode_id)
+
+    @staticmethod
+    def _results_color_ramp():
+        stops = [QgsGradientStop(0.25, QColor("#2f95d9")),
+                 QgsGradientStop(0.5, QColor("#81d450")),
+                 QgsGradientStop(0.75, QColor("#f7a728"))]
+        return QgsGradientColorRamp(QColor("#003f5c"), QColor("#d7191c"), False, stops)
+
+    @staticmethod
+    def _classification_method(mode_id):
+        method = None
+        try:
+            method = QgsApplication.classificationMethodRegistry().method(mode_id)
+        except Exception:
+            method = None
+        if method is None or method.id() != mode_id:
+            import qgis.core as qgis_core
+            cls = getattr(qgis_core, _CLASSIFICATION_CLASS_NAMES.get(mode_id, ""), None)
+            method = cls() if cls is not None else None
+        return method
+
+    @staticmethod
+    def _label_precision(vmin, vmax):
+        top = max(abs(vmin), abs(vmax))
+        if top >= 100:
+            return 1
+        if top == 0 or top >= 1:
+            return 2
+        if top >= 0.1:
+            return 3
+        return 4
+
+    def _field_min_max(self, layer, column_name):
+        idx = layer.fields().indexOf(column_name)
+        values = []
+        for feature in layer.getFeatures():
+            value = feature.attribute(idx)
+            try:
+                value = float(value)
+            except (TypeError, ValueError):
+                continue
+            if value == value:  # skip NaN
+                values.append(value)
+        return (min(values), max(values)) if values else (None, None)
+
+    def _classified_renderer(self, layer, column_name, mode_id, n_classes):
+        vmin, vmax = self._field_min_max(layer, column_name)
+        if vmin is None:
+            return None  # no values to classify
+        precision = self._label_precision(vmin, vmax)
+
+        def build(method_id):
+            method = self._classification_method(method_id)
+            if method is None:
+                return None
+            method.setLabelFormat("%1 - %2")
+            method.setLabelPrecision(precision)
+            method.setLabelTrimTrailingZeroes(True)
+            renderer = QgsGraduatedSymbolRenderer(column_name)
+            renderer.setSourceSymbol(QgsSymbol.defaultSymbol(layer.geometryType()))
+            renderer.setSourceColorRamp(self._results_color_ramp())
+            renderer.setClassificationMethod(method)
+            renderer.updateClasses(layer, n_classes)
+            if not renderer.ranges():
+                return None
+            renderer.updateColorRamp(self._results_color_ramp())
+            return renderer
+
+        renderer = build(mode_id)
+        if renderer is None and vmin != vmax and mode_id != "EqualInterval":
+            # e.g. Logarithmic Scale needs positive values
+            renderer = build("EqualInterval")
+            if renderer is not None:
+                self.iface.messageBar().pushMessage(
+                    "dbpRisk 2.0", f"'{self._map_mode_label(mode_id)}' could not classify "
+                                   f"these values; Equal Interval was used.",
+                    level=Qgis.MessageLevel.Info, duration=4)
+        if renderer is None:
+            symbol = QgsSymbol.defaultSymbol(layer.geometryType())
+            symbol.setColor(QColor("#2f95d9"))
+            label = f"{round(vmin, precision):g}"
+            renderer = QgsGraduatedSymbolRenderer(column_name, [QgsRendererRange(vmin, vmax, symbol, label)])
+        return renderer
+
+    def _threshold_renderer(self, layer, column_name):
+        """The plugin's fixed ranges (CL2 / NOM, THMs, HAAs and others)."""
         if 'CL2' in column_name or 'C_SRA' in column_name or 'C_FRA' in column_name:
             range_definitions = [
-                # Updated colors based on the request
                 (0, 0.02, "0-0.02", "#003f5c"),  # Blue for lower levels
                 (0.02, 0.05, "0.02 - 0.05", "#2f95d9"),  # Cyan for intermediate low levels
                 (0.05, 0.1, "0.05 - 0.1", "#81d450"),  # Light green for medium levels
@@ -1471,23 +2304,91 @@ class dbpSimulator:
                 (4, float('inf'), "Above 4", "#d7191c"),  # Red for highest l
             ]
 
+        ranges = []
         for min_value, max_value, label, color in range_definitions:
-            symbol = QgsSymbol.defaultSymbol(self.junctions_layer.geometryType())
+            symbol = QgsSymbol.defaultSymbol(layer.geometryType())
             symbol.setColor(QColor(color))
-            range = QgsRendererRange(min_value, max_value, symbol, label)
-            ranges.append(range)
+            ranges.append(QgsRendererRange(min_value, max_value, symbol, label))
 
-        # Create the renderer
         renderer = QgsGraduatedSymbolRenderer(column_name, ranges)
+        renderer.setClassificationMethod(QgsClassificationEqualInterval())
+        return renderer
 
-        # Set the mode to equal interval (can be changed to other modes if needed)
-        renderer.setMode(QgsGraduatedSymbolRenderer.EqualInterval)
+    def setup_map_classification_widgets(self):
+        button = getattr(self.dockwidget, "map_settings", None)
+        if button is None:
+            return
+        button.setIcon(QIcon(os.path.join(self.plugin_dir, 'images', 'theme', 'settings.svg')))
+        button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        button.clicked.connect(self.show_map_settings_dialog)
+        self._update_map_settings_tooltip()
 
-        # Apply the renderer to the layer
-        self.junctions_layer.setRenderer(renderer)
+    def _update_map_settings_tooltip(self):
+        button = getattr(self.dockwidget, "map_settings", None)
+        if button is None:
+            return
+        mode_id, n_classes = self._map_classification()
+        detail = "" if mode_id == "Thresholds" else f", {n_classes} classes"
+        button.setToolTip(f"Map classification: {self._map_mode_label(mode_id)}{detail}")
 
-        # Refresh the layer to update the rendering
-        self.junctions_layer.triggerRepaint()
+    def show_map_settings_dialog(self):
+        mode_id, n_classes = self._map_classification()
+
+        dialog = QDialog(self.dockwidget)
+        _apply_theme(dialog)
+        dialog.setWindowTitle("Map classification")
+        layout = QVBoxLayout(dialog)
+
+        form = QFormLayout()
+        mode_combo = QComboBox(dialog)
+        for label, method_id in MAP_CLASSIFICATION_MODES:
+            mode_combo.addItem(label, method_id)
+        index = mode_combo.findData(mode_id)
+        mode_combo.setCurrentIndex(index if index >= 0 else 0)
+        form.addRow("Mode:", mode_combo)
+
+        classes_spin = QSpinBox(dialog)
+        classes_spin.setRange(2, 20)
+        classes_spin.setValue(min(max(n_classes, 2), 20))
+        classes_spin.setToolTip("Number of classes (approximate for some modes).")
+        form.addRow("Classes:", classes_spin)
+        layout.addLayout(form)
+
+        note = QLabel("Used by \"Show on map\". Fixed thresholds keeps the fixed CL2/THMs/HAAs ranges.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #667085;")
+        layout.addWidget(note)
+
+        def update_classes_state(*_args):
+            classes_spin.setEnabled(mode_combo.currentData() != "Thresholds")
+
+        mode_combo.currentIndexChanged.connect(update_classes_state)
+        update_classes_state()
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        reset = buttons.addButton("Default", QDialogButtonBox.ButtonRole.ResetRole)
+        reset.clicked.connect(lambda: (mode_combo.setCurrentIndex(mode_combo.findData(DEFAULT_MAP_MODE)),
+                                       classes_spin.setValue(DEFAULT_MAP_CLASSES)))
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+
+        if not dialog.exec():
+            return
+        self.map_mode_id = mode_combo.currentData() or DEFAULT_MAP_MODE
+        self.map_n_classes = classes_spin.value()
+        self._update_map_settings_tooltip()
+        self._reclassify_current_map()
+
+    def _reclassify_current_map(self):
+        layer = getattr(self, "junctions_layer", None)
+        column = self._map_column
+        try:
+            if column and layer is not None and layer.isValid() and layer.fields().indexOf(column) >= 0:
+                self.apply_graduated_symbology(column)
+        except Exception as e:
+            self.iface.messageBar().pushMessage("dbpRisk 2.0", f"Could not update the map classes: {e}",
+                                                level=Qgis.MessageLevel.Warning, duration=4)
 
     def apply_join(self, target_layer, join_layer, join_field, target_field):
         # Check if the target layer already has the join applied
@@ -1531,6 +2432,946 @@ class dbpSimulator:
             self.dockwidget.init_conc_search_widget.setEnabled(False)
         else:
             self.dockwidget.init_conc_search_widget.setEnabled(True)
+
+    def _default_booster_excel(self):
+        return os.path.join(self.plugin_dir, "data", "booster_optimization", "existingBS.xlsx")
+
+    def _booster_excel_path(self):
+        widget = getattr(self.dockwidget, "booster_excel_path", None)
+        path = widget.text().strip() if widget is not None else ""
+        return path or None
+
+    def _set_booster_excel(self, path):
+        self.dockwidget.booster_excel_path.setText(path or "")
+        self.dockwidget.booster_excel_path.setToolTip(path or "No existing boosters")
+        self.dockwidget.booster_excel_path.setCursorPosition(0)
+        self.update_booster_inputs_note()
+
+    def setup_booster_inputs(self):
+        if getattr(self.dockwidget, "_booster_inputs_ready", False):
+            self.update_booster_inputs_note()
+            return
+        self.dockwidget._booster_inputs_ready = True
+        default = self._default_booster_excel()
+        self._set_booster_excel(default if os.path.isfile(default) else None)
+        self.dockwidget.booster_excel_browse.clicked.connect(self.browse_booster_excel)
+        self.dockwidget.booster_excel_clear.clicked.connect(lambda: self._set_booster_excel(None))
+        self.dockwidget.booster_progress.setFormat("1) Optimal Location  %p%")
+        self.dockwidget.booster_progress_2.setFormat("2) Injection Scheduling  %p%")
+        self.dockwidget.booster_progress_box.setVisible(False)
+        self.dockwidget.booster_cancel.clicked.connect(self._cancel_booster)
+
+    def browse_booster_excel(self):
+        current = self._booster_excel_path()
+        start = os.path.dirname(current) if current else os.path.dirname(self._default_booster_excel())
+        path, _ = QFileDialog.getOpenFileName(self.dockwidget, "Existing boosters Excel file", start,
+                                              "Excel files (*.xlsx *.xls)")
+        if path:
+            self._set_booster_excel(path)
+
+    @staticmethod
+    def _booster_excel_step(df):
+        import pandas as pd
+        try:
+            first = df["sensorlocation"].iloc[0]
+            times = df.loc[df["sensorlocation"] == first, "time"].head(2).astype(str).tolist()
+            if len(times) < 2:
+                return None
+            try:
+                step = pd.to_timedelta(times[1]) - pd.to_timedelta(times[0])
+            except (ValueError, TypeError):
+                step = pd.to_datetime(times[1]) - pd.to_datetime(times[0])
+            seconds = int(step.total_seconds())
+            return seconds if seconds > 0 else None
+        except Exception:
+            return None
+
+    def _booster_inputs(self):
+        model_name = self.dockwidget.network_models.currentText().strip()
+        network = os.path.join(self.plugin_dir, "data", "network_models", model_name) if model_name else ""
+        return model_name, network, self._booster_excel_path()
+
+    def update_booster_inputs_note(self, *args):
+        try:
+            model_name, _, excel = self._booster_inputs()
+            if not excel:
+                boosters = "<b>none</b> <span style='color:#667085'>(run without existing boosters)</span>"
+            elif os.path.isfile(excel):
+                boosters = f"<b>{html.escape(os.path.basename(excel))}</b>"
+            else:
+                boosters = (f"<b>{html.escape(os.path.basename(excel))}</b> "
+                            "<span style='color:#b42318'>- file not found</span>")
+            self.dockwidget.booster_inputs_note.setText(
+                f"Network: <b>{html.escape(model_name or 'not selected')}</b> "
+                f"<span style='color:#667085'>(from the Mechanistic Model tab)</span><br>"
+                f"Existing boosters: {boosters}")
+        except Exception:
+            logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
+
+    def on_calculate_m(self):
+        from qgis.PyQt.QtWidgets import QMessageBox as _MsgBox
+        import importlib.util
+        import pandas as pd
+
+        title = "Booster optimisation"
+        if getattr(self, '_booster_task', None) is not None:
+            _MsgBox.information(self.dockwidget, title, "A booster optimisation is already running.\n"
+                                "You can follow or cancel it in the task bar at the bottom of QGIS.")
+            return
+
+        # read values from dockwidget (network and data come from the Mechanistic Model tab)
+        model_name, network, excel = self._booster_inputs()
+        upper_bound = self.dockwidget.threshold_upper_bound.value()
+        lower_bound = self.dockwidget.threshold_lower_bound.value()
+        boosters = int(self.dockwidget.number_boosters_m.value())
+        sim_days = int(self.dockwidget.booster_sim_days.value())
+
+        problems = []
+        if not model_name.lower().endswith('.inp') or not os.path.isfile(network):
+            problems.append("Select a hydraulic model (.inp) in the Mechanistic Model tab.")
+        if excel and not os.path.isfile(excel):
+            problems.append("The existing boosters file was not found:\n" + excel +
+                            "\nChoose another file, or clear it to run without existing boosters.")
+        if lower_bound >= upper_bound:
+            problems.append("The lower bound must be smaller than the upper bound.")
+        if boosters < 1:
+            problems.append("The number of boosters must be at least 1.")
+        if sim_days < 1:
+            problems.append("The simulation duration must be at least 1 day.")
+        if problems:
+            _MsgBox.warning(self.dockwidget, title, "\n".join(problems))
+            return
+
+        use_gurobi = importlib.util.find_spec("gurobipy") is not None
+        needed = ["scipy", "osqp"] + ([] if use_gurobi else ["cvxpy", "highspy"])
+        missing = [m for m in needed if importlib.util.find_spec(m) is None]
+        if missing:
+            _MsgBox.warning(
+                self.dockwidget, title,
+                "The booster optimisation needs these Python packages, which are not installed:\n\n"
+                + ", ".join(missing) +
+                "\n\nThey are listed in installpackages/requirements.txt: restart QGIS and dbpRisk "
+                "will show the installer to run.")
+            return
+
+        try:
+            G = epanet(network)
+            node_ids = set(G.getNodeNameID())
+            G.unload()
+        except Exception as e:
+            _MsgBox.warning(self.dockwidget, title, f"Could not open the network:\n{network}\n\n{e}")
+            return
+
+        existing_ids, existing_sources = [], []
+        if excel:
+            excel_name = os.path.basename(excel)
+            try:
+                df = pd.read_excel(excel)
+            except Exception as e:
+                _MsgBox.warning(self.dockwidget, title, f"Could not read {excel_name}:\n{excel}\n\n{e}")
+                return
+            missing_cols = [c for c in ("time", "value", "sensorlocation", "source") if c not in df.columns]
+            if missing_cols:
+                _MsgBox.warning(
+                    self.dockwidget, title,
+                    f"{excel_name} is missing the column(s): {', '.join(missing_cols)}\n\n{excel}\n\n"
+                    "The existing booster stations file needs one row per time step:\n"
+                    "time, value, parameter, sensorlocation, units, source\n"
+                    "(sensorlocation = booster node ID in the network, source = CONCEN / MASS / SETPOINT / FLOWPACED).")
+                return
+            existing_ids = list(dict.fromkeys(df["sensorlocation"].tolist()))
+            existing_sources = [df.loc[df["sensorlocation"] == i, "source"].iloc[0] for i in existing_ids]
+            unknown = [str(i) for i in existing_ids if i not in node_ids]
+            if unknown:
+                reply = _MsgBox.question(
+                    self.dockwidget, title,
+                    f"These boosters in {excel_name} are not nodes of {model_name}:\n\n"
+                    + ", ".join(unknown[:20]) + ("…" if len(unknown) > 20 else "") +
+                    "\n\nThe file is probably for another network. Run without existing boosters?\n"
+                    "(No: choose the existing boosters file of this network first.)",
+                    _MsgBox.StandardButton.Yes | _MsgBox.StandardButton.No, _MsgBox.StandardButton.No)
+                if reply != _MsgBox.StandardButton.Yes:
+                    return
+                excel, existing_ids, existing_sources = None, [], []
+            else:
+                step = self._booster_excel_step(df)
+                if step and step != BOOSTER_TIME_STEP:
+                    reply = _MsgBox.question(
+                        self.dockwidget, title,
+                        f"{excel_name} has a value every {step / 60:g} min, but the optimisation runs with a "
+                        f"{BOOSTER_TIME_STEP / 60:g}-min step, so the existing boosters would be read as "
+                        f"{BOOSTER_TIME_STEP / 60:g}-min values (stretched in time).\n\nRun anyway?",
+                        _MsgBox.StandardButton.Yes | _MsgBox.StandardButton.No, _MsgBox.StandardButton.No)
+                    if reply != _MsgBox.StandardButton.Yes:
+                        return
+
+        work_dir = os.path.join(self.plugin_dir, "data", "booster_optimization",
+                                os.path.splitext(model_name)[0])
+        settings = [f"Network: {model_name}"]
+        if excel:
+            settings += [f"Existing boosters file: {os.path.basename(excel)}",
+                         f"Existing boosters: {', '.join(map(str, existing_ids))}"]
+        else:
+            settings.append("Existing boosters: none")
+        settings += [f"Bounds: {lower_bound} – {upper_bound} mg/L", f"Max number of boosters: {boosters}",
+                     f"Simulation duration: {sim_days} day{'s' if sim_days != 1 else ''}",
+                     f"Time step: {BOOSTER_TIME_STEP // 60} min",
+                     f"Solver: {'Gurobi' if use_gurobi else 'HiGHS / OSQP'}"]
+        confirm = _MsgBox(
+            _MsgBox.Icon.Question, title,
+            "<p>Run the chlorine booster optimisation?</p>"
+            "<p>" + "<br>".join(html.escape(line) for line in settings) + "</p>"
+            "<p>The algorithm first identifies the optimal locations and then proceeds to optimise the "
+            "injection schedules. This second stage involves running multiple water-quality simulations and "
+            "may take some time. QGIS will remain responsive throughout the process. You can monitor progress "
+            "and estimated time remaining, or cancel the operation at any time, using the controls displayed "
+            "below the <b>Calculate</b> button.</p>",
+            _MsgBox.StandardButton.Yes | _MsgBox.StandardButton.No, self.dockwidget)
+        confirm.setTextFormat(Qt.TextFormat.RichText)
+        confirm.setDefaultButton(_MsgBox.StandardButton.Yes)
+        confirm.exec()
+        if confirm.standardButton(confirm.clickedButton()) != _MsgBox.StandardButton.Yes:
+            return
+
+        from .booster.booster_task import BoosterOptimizationTask
+        params = {
+            "network": network, "excel": excel, "work_dir": work_dir,
+            "lower_bound": lower_bound, "upper_bound": upper_bound, "num_boosters": boosters,
+            "existing_ids": existing_ids, "existing_sources": existing_sources,
+            "sim_days": sim_days,
+            "optimizer": "Gurobi" if use_gurobi else "Highs",
+            "time_step": BOOSTER_TIME_STEP,
+        }
+
+        import matplotlib.pyplot as _plt
+        self._booster_prev_backend = _plt.get_backend()
+        try:
+            _plt.switch_backend("Agg")
+        except Exception:
+            self._booster_prev_backend = None
+
+        task = BoosterOptimizationTask(params)
+        task.task_finished.connect(self._on_booster_finished)
+        task.bar_progress.connect(self._on_booster_bar)
+        task.status_changed.connect(self._on_booster_status)
+        task.placement_done.connect(self._on_booster_placement_done)
+        self._booster_task = task
+        self.dockwidget.calculate_m.setEnabled(False)
+        self._booster_cancelling = False
+        self.dockwidget.booster_progress.setValue(0)
+        self.dockwidget.booster_progress_2.setValue(0)
+        self.dockwidget.booster_status.setText("Starting the booster optimisation...")
+        self.dockwidget.booster_cancel.setEnabled(True)
+        self.dockwidget.booster_cancel.setVisible(True)
+        self.dockwidget.booster_progress_box.setVisible(True)
+        QgsApplication.taskManager().addTask(task)
+        self.iface.messageBar().pushMessage(
+            "dbpRisk 2.0", "Booster optimisation started - progress is shown under the Calculate button.",
+            level=Qgis.MessageLevel.Info, duration=6)
+
+    def _on_booster_bar(self, index, value):
+        if getattr(self, '_booster_cancelling', False):
+            return
+        try:
+            bar = self.dockwidget.booster_progress if index == 1 else self.dockwidget.booster_progress_2
+            bar.setValue(int(value))
+        except Exception:
+            logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
+
+    def _on_booster_status(self, text):
+        if getattr(self, '_booster_cancelling', False):
+            return
+        try:
+            self.dockwidget.booster_status.setText(text)
+        except Exception:
+            logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
+
+    def _cancel_booster(self):
+        task = getattr(self, '_booster_task', None)
+        if task is None or getattr(self, '_booster_cancelling', False):
+            return
+        self._booster_cancelling = True
+        self.dockwidget.booster_cancel.setEnabled(False)
+        self.dockwidget.booster_status.setText("Stopping the booster optimisation...")
+        task.cancel()
+
+    def _on_booster_placement_done(self, info):
+        from qgis.PyQt.QtWidgets import QMessageBox as _MsgBox
+        if getattr(self, '_booster_cancelling', False):
+            return
+        folder = info.get("results_folder")
+        if folder and os.path.isdir(folder):
+            QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
+        options = info.get("placement_options") or []
+        chosen = [str(x) for x in (info.get("selected_boosters") or [])]
+        items = "".join(f"<li><b>{k} booster{'s' if k > 1 else ''}:</b> {html.escape(', '.join(map(str, nodes)))}</li>"
+                        for k, nodes in enumerate(options, start=1))
+        seconds = info.get("seconds") or 0
+        if seconds >= 60:
+            took = f"{seconds / 60:.1f} min"
+        elif seconds < 1:
+            took = "less than a second"
+        else:
+            took = f"{seconds:.0f} second{'s' if round(seconds) != 1 else ''}"
+        names = (", ".join(chosen[:-1]) + " and " + chosen[-1]) if len(chosen) > 1 else "".join(chosen)
+        target = (f"booster{'s' if len(chosen) > 1 else ''} <b>{html.escape(names)}</b>" if chosen
+                  else "the selected locations")
+        days = info.get("sim_days")
+        windows = info.get("windows") or 0
+        sims = info.get("simulations") or 0
+        opened = bool(folder and os.path.isdir(folder))
+        text = (
+            f"<p><b>Optimal booster locations identified in {took}.</b></p>"
+            f"<ul>{items}</ul>"
+            "<p>The booster placement figures have been saved in the results folder"
+            + (", which has been opened automatically." if opened else ".") + "</p>"
+            "<p><b>Simulation and optimisation now starting</b><br>"
+            f"Running the analysis for {target}"
+            + (f" over {'an' if str(days).startswith('8') or days in (11, 18) else 'a'} <b>{days}-day period</b>"
+               if days else "") + ":</p>"
+            "<ol>"
+            f"<li><b>Booster water-quality simulations (Progress bar 2):</b> {sims:,} water-quality "
+            f"simulation{'s' if sims != 1 else ''} will be performed. This stage is relatively quick if results "
+            "from a previous run with the same settings are available, as they can be reused.</li>"
+            "<li><b>Injection schedule optimisation (Progress bar 2):</b> The algorithm optimises the injection "
+            f"schedules across {windows} time window{'s' if windows != 1 else ''}. This is the most "
+            "computationally intensive stage and may take considerably longer.</li>"
+            "</ol>"
+            "<p><b>You can continue working in QGIS while the calculations run.</b> The progress bars below the "
+            "<b>Calculate</b> button display the progress and estimated time remaining. The final results will "
+            "open automatically once the process is complete.</p>")
+        box = _MsgBox(_MsgBox.Icon.Information, "Optimal booster locations identified", text,
+                      _MsgBox.StandardButton.Ok, self.dockwidget)
+        box.setTextFormat(Qt.TextFormat.RichText)
+        box.setWindowModality(Qt.WindowModality.NonModal)
+        box.show()
+        self._booster_placement_box = box
+
+    def _on_booster_finished(self, result, error):
+        from qgis.PyQt.QtWidgets import QMessageBox as _MsgBox
+        import matplotlib.pyplot as _plt
+        self._booster_task = None
+        self._booster_cancelling = False
+        try:
+            self.dockwidget.calculate_m.setEnabled(True)
+            self.dockwidget.booster_cancel.setVisible(False)
+            if error:
+                self.dockwidget.booster_status.setText(error.strip().splitlines()[0])
+            elif result is None:
+                self.dockwidget.booster_status.setText("Booster optimisation cancelled.")
+            else:
+                self.dockwidget.booster_progress.setValue(100)
+                self.dockwidget.booster_progress_2.setValue(100)
+                self.dockwidget.booster_status.setText(
+                    f"Finished in {result['seconds'] / 60:.1f} min. Results: {result['results_folder']}")
+        except Exception:
+            logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
+        prev = getattr(self, '_booster_prev_backend', None)
+        if prev:
+            try:
+                _plt.switch_backend(prev)
+            except Exception:
+                logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
+
+        if error:
+            text = error if len(error) < 3000 else error[-3000:]
+            _MsgBox.critical(self.dockwidget, "Booster optimisation failed", text)
+            return
+        if result is None:
+            self.iface.messageBar().pushMessage("dbpRisk 2.0", "Booster optimisation cancelled.",
+                                                level=Qgis.MessageLevel.Warning, duration=5)
+            return
+        self.iface.messageBar().pushMessage(
+            "dbpRisk 2.0",
+            f"Booster optimisation finished in {result['seconds'] / 60:.1f} min. "
+            f'Results: <a href="file:///{result["results_folder"]}">{result["results_folder"]}</a>',
+            level=Qgis.MessageLevel.Success, duration=10)
+        self.show_booster_results(result)
+
+    def show_booster_results(self, result):
+        from qgis.PyQt.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, QTabWidget,
+                                         QScrollArea, QPushButton)
+        from qgis.PyQt.QtGui import QPixmap
+        import glob
+
+        dialog = QDialog(self.iface.mainWindow())
+        _apply_theme(dialog)
+        dialog.setWindowTitle("Chlorine Booster Optimisation Results")
+        dialog.resize(1000, 800)
+        dialog.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.WindowMinimizeButtonHint |
+                              Qt.WindowType.WindowMaximizeButtonHint | Qt.WindowType.WindowCloseButtonHint)
+        layout = QVBoxLayout(dialog)
+
+        above = result.get("threshold_nodes") or {}
+        summary = QLabel(
+            f"<b>Selected booster stations:</b> {html.escape(', '.join(map(str, result['selected_boosters'])) or '-')}"
+            f"<br><b>Solver:</b> {html.escape(result['solver'])} &nbsp;|&nbsp; "
+            f"<b>Run time:</b> {result['seconds'] / 60:.1f} min &nbsp;|&nbsp; "
+            f"<b>Nodes above the threshold:</b> {len(above)}"
+            f"<br><b>Time per step:</b> "
+            + html.escape(" · ".join(f"{n} {sec / 60:.1f} min" for n, sec in result.get("timings", [])))
+            + f"<br><b>Schedules:</b> {html.escape(result['schedules_excel'])}")
+        summary.setTextFormat(Qt.TextFormat.RichText)
+        summary.setWordWrap(True)
+        summary.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(summary)
+
+        tabs = QTabWidget()
+        images = [f for f in glob.glob(os.path.join(result["results_folder"], "*.png"))
+                  if os.path.getmtime(f) >= result["started"] - 1]
+        images.sort(key=os.path.getmtime)
+        for path in images:
+            pix = QPixmap(path)
+            if pix.isNull():
+                continue
+            label = QLabel()
+            label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            label.setPixmap(pix.scaledToWidth(940, Qt.TransformationMode.SmoothTransformation)
+                            if pix.width() > 940 else pix)
+            area = QScrollArea()
+            area.setWidgetResizable(True)
+            area.setWidget(label)
+            name = os.path.splitext(os.path.basename(path))[0].replace("_", " ")
+            tabs.addTab(area, name[:28])
+        if tabs.count() == 0:
+            tabs.addTab(QLabel("No figures were produced."), "Figures")
+        layout.addWidget(tabs, stretch=1)
+
+        buttons = QHBoxLayout()
+        open_folder = QPushButton("Open results folder")
+        open_folder.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(result["results_folder"])))
+        open_log = QPushButton("Open log")
+        open_log.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(result["log"])))
+        close = QPushButton("Close")
+        close.clicked.connect(dialog.close)
+        buttons.addWidget(open_folder)
+        buttons.addWidget(open_log)
+        buttons.addStretch()
+        buttons.addWidget(close)
+        layout.addLayout(buttons)
+        _apply_theme(dialog, full=True)
+        dialog.show()
+        self._booster_results_dialog = dialog
+
+
+
+    def calculate_affected(self):
+
+        import os
+        from openpyxl import load_workbook
+        from qgis.PyQt.QtWidgets import QMessageBox
+
+        G = None
+
+        try:
+            write_excel_path = self.dockwidget.excel_path_2.text().strip()
+            selected_model = self.dockwidget.network_models.currentText()
+            model_path = os.path.join(self.plugin_dir, "data", "network_models", selected_model)
+
+            if not selected_model or selected_model.strip().upper() == "IMPORT FILE":
+                QMessageBox.warning(self.dockwidget, "Warning", "Please select a hydraulic model.")
+                return
+
+            if not os.path.exists(model_path):
+                QMessageBox.warning(self.dockwidget, "Warning", f"Model not found:\n{model_path}")
+                return
+
+            G = epanet(model_path)
+
+            node_names = G.getNodeNameID()
+            dma_node_indices = [i for i, name in enumerate(node_names) if 'dist' in str(name).lower()]
+
+            demand_per_node_all = G.getNodeBaseDemands()[1]
+            demand_per_node = [demand_per_node_all[i] for i in dma_node_indices]
+
+            total_dma_demand = sum(demand_per_node)
+
+            if total_dma_demand == 0:
+                G.unload()
+                G = None
+                QMessageBox.warning(self.dockwidget, "Warning", "Total DMA demand is 0.")
+                return
+
+            perc_per_node = [d / total_dma_demand for d in demand_per_node]
+            total_population = self.dockwidget.population_spinbox.value()
+            thms_threshold = self.dockwidget.thm_threshold_spinbox.value()
+            population_per_node = [p * total_population for p in perc_per_node]
+            dma_node_names = [node_names[i] for i in dma_node_indices]
+
+            G.unload()
+            G = None
+
+            wb = load_workbook(write_excel_path)
+
+            if "THMs_stats" not in wb.sheetnames:
+                wb.close()
+                QMessageBox.critical(self.dockwidget, "Error", "THMs_stats sheet was not found.")
+                return
+
+            ws_thms = wb["THMs_stats"]
+            headers = [cell.value for cell in ws_thms[1]]
+
+            nodeid_col = None
+            max_col = None
+
+            for i, h in enumerate(headers, start=1):
+                htxt = str(h).strip() if h is not None else ""
+                if htxt in ("nodeID", "NodeID", "NODE ID"):
+                    nodeid_col = i
+                if htxt == "Max":
+                    max_col = i
+
+            if nodeid_col is None or max_col is None:
+                wb.close()
+                QMessageBox.critical(
+                    self.dockwidget,
+                    "Error",
+                    "THMs_stats must contain nodeID/NodeID/NODE ID and Max columns."
+                )
+                return
+
+            thms_lookup = {}
+            for row in range(2, ws_thms.max_row + 1):
+                node_id = ws_thms.cell(row=row, column=nodeid_col).value
+                max_val = ws_thms.cell(row=row, column=max_col).value
+
+                if node_id is None:
+                    continue
+
+                node_id = str(node_id).strip()
+
+                try:
+                    max_val = float(max_val) if max_val is not None else None
+                except:
+                    max_val = None
+
+                thms_lookup[node_id] = max_val
+
+            if "Population" in wb.sheetnames:
+                del wb["Population"]
+
+            ws_pop = wb.create_sheet("Population")
+            ws_pop.append([
+                "nodeID",
+                "dma_node_indices",
+                "Demand_per_node",
+                "population_per_node",
+                "threshold",
+                "status",
+                "Max"
+            ])
+            total_affected = 0
+            for idx, node_id, demand, pop in zip(dma_node_indices, dma_node_names, demand_per_node, population_per_node):
+                max_val = thms_lookup.get(str(node_id).strip(), None)
+                status = "over" if (max_val is not None and max_val >= thms_threshold) else "under"
+                if status == "over":
+                    total_affected += pop
+
+                ws_pop.append([
+                    node_id,
+                    idx,
+                    demand,
+                    pop,
+                    thms_threshold,
+                    status,
+                    max_val
+                ])
+
+            wb.save(write_excel_path)
+
+            self.remove_all_joins()
+            sheet_name = "Population"
+            try:
+                sheet_layer = self.load_excel_layer(sheet_name, excel_file=write_excel_path)
+            except Exception as e:
+                QMessageBox.critical(self.dockwidget, "Error", f"Failed to load Population sheet:\n{str(e)}")
+                return
+            layer_name = "Population"
+            if not QgsProject.instance().mapLayersByName(layer_name):
+                sheet_layer.setName(layer_name)
+                QgsProject.instance().addMapLayer(sheet_layer, False)
+
+            self.apply_join(self.junctions_layer, sheet_layer, "nodeID", "id")
+
+            self.junctions_layer.updateFields()
+
+            status_field = None
+            for f in self.junctions_layer.fields():
+                if f.name() == "status":
+                    status_field = "status"
+                    break
+                if f.name() == "Population_status":
+                    status_field = "Population_status"
+                    break
+
+            if status_field is None:
+                available_fields = [f.name() for f in self.junctions_layer.fields()]
+                QMessageBox.critical(
+                    self.dockwidget,
+                    "Error",
+                    "Joined status field not found.\nAvailable fields:\n" + "\n".join(available_fields)
+                )
+                return
+
+            over_ids = []
+
+            for feat in self.junctions_layer.getFeatures():
+                try:
+                    val = feat[status_field]
+                except Exception:
+                    logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
+                    continue
+
+                if val is not None and str(val).strip().lower() == "over":
+                    over_ids.append(feat.id())
+
+            self.junctions_layer.removeSelection()
+
+            if over_ids:
+                self.junctions_layer.selectByIds(over_ids)
+
+            self.junctions_layer.triggerRepaint()
+            self.iface.mapCanvas().refresh()
+
+            wb.close()
+            return round(total_affected)
+
+        except Exception as e:
+            try:
+                if G is not None:
+                    G.unload()
+            except Exception:
+                logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
+
+            QMessageBox.critical(self.dockwidget, "Error", f"calculate_affected failed:\n{str(e)}")
+
+    def _check_scenario_excel(self, path, label, required):
+        if not path:
+            if required:
+                return (f"Please select the {label} file first.\n\n"
+                        f"Use the folder button next to '{label}' to choose an exported results file (.xlsx).")
+            return None
+        if not os.path.isfile(path):
+            return f"The {label} file was not found:\n{path}"
+        if os.path.splitext(path)[1].lower() not in ('.xlsx', '.xlsm'):
+            return (f"The {label} file must be an Excel .xlsx file:\n{path}\n\n"
+                    f"Old .xls files are not supported. Open it in Excel and save it as .xlsx.")
+        return None
+
+    def on_calculate_risk_h(self):
+
+        import os
+        import numpy as np
+        import pandas as pd
+        from qgis.PyQt.QtWidgets import QVBoxLayout
+        from matplotlib.figure import Figure
+        from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
+
+
+        from qgis.PyQt.QtWidgets import QMessageBox as _MsgBox
+        baseline = (self.dockwidget.excel_path_2.text().strip() or (self.imported_excel_1 or '')).strip()
+        control = (self.dockwidget.excel_path_3.text().strip() or (self.imported_excel_2 or '')).strip()
+        problem = (self._check_scenario_excel(baseline, "Baseline Scenario", required=True)
+                   or self._check_scenario_excel(control, "Control Scenario", required=False))
+        if problem:
+            _MsgBox.warning(self.dockwidget, "Scenario Comparison", problem)
+            return
+        self.imported_excel_1 = baseline
+        self.imported_excel_2 = control or None
+
+        affected_pop = self.calculate_affected()
+        # ---------------------------------------------------------------------
+        # 1. Read deterministic inputs
+        # ---------------------------------------------------------------------
+        injection_rate_h = self.dockwidget.injection_rate_h.value()
+        body_weight_h = self.dockwidget.body_weight_h.value()
+        exposure_frequency_h = self.dockwidget.exposure_frequency_h.value()
+        exposure_duration_h = self.dockwidget.exposure_duration_h.value()
+        average_time_h = self.dockwidget.average_time_h.value()
+
+        # ---------------------------------------------------------------------
+        # 2. Read Monte Carlo spread inputs
+        # ---------------------------------------------------------------------
+        injection_rate_mc = self.dockwidget.injection_rate_montecarlo.value()
+        body_weight_mc = self.dockwidget.body_weight_montecarlo.value()
+        exposure_frequency_mc = 0
+        exposure_duration_mc = 0
+        average_time_mc = 0
+
+        # ---------------------------------------------------------------------
+        # 3. Monte Carlo iterations
+        # ---------------------------------------------------------------------
+        n_mc = int(self.dockwidget.montecarlo_iterations.value())
+        if n_mc <= 0:
+            raise ValueError("Monte Carlo iterations must be greater than zero.")
+
+        # ---------------------------------------------------------------------
+        # 4. File paths
+        # ---------------------------------------------------------------------
+        tmp_folder = os.path.join(os.path.dirname(__file__), 'data', 'tmp_data')
+        plots_folder = os.path.join(tmp_folder, 'plots')
+        os.makedirs(tmp_folder, exist_ok=True)
+        os.makedirs(plots_folder, exist_ok=True)
+
+        tmp_data_path = self.imported_excel_1
+        tmp_data_path_2 = self.imported_excel_2
+        plot_add_path = os.path.join(plots_folder, 'risk_add_histogram.png')
+
+        # ---------------------------------------------------------------------
+        # 5. Load THMs statistics sheet
+        # ---------------------------------------------------------------------
+        from qgis.PyQt.QtWidgets import QMessageBox
+
+        if not tmp_data_path:
+            QMessageBox.warning(
+                None,
+                "Missing Excel File",
+                "Primary Excel file is missing."
+            )
+            return
+
+        df_s1 = pd.read_excel(tmp_data_path, sheet_name='THMs_stats')
+
+        if 'Max' not in df_s1.columns:
+            raise ValueError("THMs_stats sheet must contain a 'Max' column.")
+        if 'NodeID' not in df_s1.columns:
+            raise ValueError("THMs_stats sheet must contain a 'NodeID' column.")
+
+        df_s1['Max'] = pd.to_numeric(df_s1['Max'], errors='coerce')
+
+        excel_2_path = getattr(self, 'imported_excel_2', None)
+        df_s1 = df_s1[
+            df_s1['NodeID'].astype('string[python]').str.contains('dist', case=False, na=False, regex=False) &
+            df_s1['Max'].notna() &
+            (df_s1['Max'] > 0)
+        ].copy()
+
+        has_s1 = not df_s1.empty
+        has_s2 = (
+            excel_2_path is not None and
+            isinstance(excel_2_path, str) and
+            excel_2_path.strip() != '' and
+            os.path.isfile(excel_2_path)
+        )
+
+        df_s2 = None
+        if has_s2:
+            df_s2 = pd.read_excel(excel_2_path, sheet_name='THMs_stats')
+            if 'Max' not in df_s2.columns:
+                raise ValueError("THMs_stats sheet (excel_2) must contain a 'Max' column.")
+            if 'NodeID' not in df_s2.columns:
+                raise ValueError("THMs_stats sheet (excel_2) must contain a 'NodeID' column.")
+
+        # ---------------------------------------------------------------------
+        # 6. BASELINE / DETERMINISTIC CALCULATION
+        # ---------------------------------------------------------------------
+        df_s1['ADD'] = (
+            (df_s1['Max'] / 1000.0) *
+            injection_rate_h *
+            exposure_frequency_h *
+            exposure_duration_h
+        ) / (body_weight_h * average_time_h)
+
+        df_s1 = df_s1.drop(columns=[c for c in ('Ri', 'HQ', 'Ri_MC_mean', 'Ri_MC_P95', 'HQ_MC_mean', 'HQ_MC_P95')
+                                    if c in df_s1.columns])
+
+        # ---------------------------------------------------------------------
+        # 7. MONTE CARLO CALCULATION
+        # ---------------------------------------------------------------------
+        rng = np.random.default_rng(42)
+
+        ir_samples = rng.normal(injection_rate_h, injection_rate_mc, n_mc)
+        bw_samples = rng.normal(body_weight_h, body_weight_mc, n_mc)
+        ef_samples = rng.normal(exposure_frequency_h, exposure_frequency_mc, n_mc)
+        ed_samples = rng.normal(exposure_duration_h, exposure_duration_mc, n_mc)
+        at_samples = rng.normal(average_time_h, average_time_mc, n_mc)
+
+        ir_samples = np.clip(ir_samples, 1e-9, None)
+        bw_samples = np.clip(bw_samples, 1e-9, None)
+        ef_samples = np.clip(ef_samples, 1e-9, None)
+        ed_samples = np.clip(ed_samples, 1e-9, None)
+        at_samples = np.clip(at_samples, 1e-9, None)
+
+        Max_s1 = df_s1['Max'].to_numpy(dtype=float)
+
+        if has_s2:
+            df_s2 = pd.read_excel(excel_2_path, sheet_name='THMs_stats')
+            if 'Max' not in df_s2.columns:
+                raise ValueError("Control scenario Excel must contain a 'Max' column.")
+            n_nodes = min(len(Max_s1), len(df_s2['Max']))
+            Max_s1 = Max_s1[:n_nodes]
+            Max_s2 = df_s2['Max'].to_numpy(dtype=float)[:n_nodes]
+            C_s2 = Max_s2 / 1000.0
+
+        C_s1 = Max_s1 / 1000.0
+
+        base_factor = ((ir_samples * ef_samples * ed_samples) / (bw_samples * at_samples))[:, None]
+
+        ADD_s1 = base_factor * C_s1[None, :]
+
+        if has_s2:
+            ADD_s2 = base_factor * C_s2[None, :]
+
+        df_s1['ADD_MC_mean'] = np.mean(ADD_s1, axis=0)
+        df_s1['ADD_MC_P95'] = np.percentile(ADD_s1, 95, axis=0)
+
+        ADD_s1_all = ADD_s1.ravel()
+
+        if has_s2:
+            ADD_s2_all = ADD_s2.ravel()
+
+        # ---------------------------------------------------------------------
+        # 8. Save results back to Excel
+        # ---------------------------------------------------------------------
+        with pd.ExcelWriter(
+            tmp_data_path,
+            engine='openpyxl',
+            mode='a',
+            if_sheet_exists='replace'
+        ) as writer:
+            df_s1.to_excel(writer, sheet_name='THMs_stats', index=False)
+
+        # ---------------------------------------------------------------------
+        # 9. Plot ADD histogram
+        # ---------------------------------------------------------------------
+        fig_add = Figure(figsize=(9, 5))
+        ax_add = fig_add.add_subplot(111)
+
+        ax_add.hist(ADD_s1_all, bins=80, density=True, alpha=0.6, label='Baseline Scenario')
+        if has_s2:
+            ax_add.hist(ADD_s2_all, bins=80, density=True, alpha=0.6, label='Control Scenario')
+
+        ax_add.set_xlabel('Average Daily Dose (mg/kg·day)')
+        ax_add.set_ylabel('Probability Density')
+        ax_add.set_title('Frequency distribution of THMs daily intake')
+        ax_add.legend(loc='best', fontsize=8)
+        ax_add.grid(True, alpha=0.3)
+        fig_add.tight_layout()
+        fig_add.savefig(plot_add_path, dpi=300, bbox_inches='tight')
+
+        # ---------------------------------------------------------------------
+        # 12. Prepare summary stats
+        # ---------------------------------------------------------------------
+        mean_add_s1 = float(np.mean(ADD_s1_all))
+        p95_add_s1 = float(np.percentile(ADD_s1_all, 95))
+
+        if has_s2:
+            mean_add_s2 = float(np.mean(ADD_s2_all))
+            p95_add_s2 = float(np.percentile(ADD_s2_all, 95))
+
+        # ---------------------------------------------------------------------
+        # 13. Results Modal Dialog
+        # ---------------------------------------------------------------------
+        from qgis.PyQt.QtWidgets import (
+            QDialog, QVBoxLayout, QHBoxLayout, QLabel,
+            QFrame, QSizePolicy, QComboBox
+        )
+        from qgis.PyQt.QtCore import Qt
+        from qgis.PyQt.QtGui import QStandardItemModel, QStandardItem
+        from matplotlib.figure import Figure
+        from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
+        from matplotlib.backends.backend_qtagg import NavigationToolbar2QT as NavigationToolbar
+
+        dialog = QDialog(self.iface.mainWindow())
+        _apply_theme(dialog)
+        dialog.setWindowTitle("THM Average Daily Dose (ADD) Report")
+        dialog.setMinimumSize(950, 820)
+        dialog.setModal(False)
+        dialog.setWindowFlags(
+            Qt.WindowType.Window |
+            Qt.WindowType.WindowMinimizeButtonHint |
+            Qt.WindowType.WindowMaximizeButtonHint |
+            Qt.WindowType.WindowCloseButtonHint
+        )
+
+        layout = QVBoxLayout(dialog)
+        layout.setSpacing(10)
+        layout.setContentsMargins(16, 16, 16, 12)
+
+        sub = QLabel(f"Monte Carlo: {n_mc:,} iterations")
+        sub.setStyleSheet("font-size: 11px; color: #666;")
+        layout.addWidget(sub)
+
+        line = QFrame()
+        line.setFrameShape(QFrame.Shape.HLine)
+        line.setStyleSheet("color: #ddd;")
+        layout.addWidget(line)
+
+        rows_html = f"""
+            <tr>
+                <td><b>Baseline</b></td>
+                <td>{mean_add_s1:.2e}</td>
+                <td>{p95_add_s1:.2e}</td>
+            </tr>
+        """
+
+        if has_s2:
+            rows_html += f"""
+            <tr>
+                <td><b>Control</b></td>
+                <td>{mean_add_s2:.2e}</td>
+                <td>{p95_add_s2:.2e}</td>
+            </tr>
+            """
+
+        table_html = f"""
+        <table border='1' cellspacing='0' cellpadding='6'
+            style='border-collapse:collapse; width:100%;
+                font-size:12px; font-family:Segoe UI;'>
+            <thead>
+                <tr style='background:#1a1a2e; color:white;'>
+                    <th>Scenario</th>
+                    <th>Mean ADD (mg/kg·day)</th>
+                    <th>P95 ADD (mg/kg·day)</th>
+                </tr>
+            </thead>
+            <tbody>{rows_html}</tbody>
+        </table>
+
+        <p style="margin-top:10px; font-family:Segoe UI; font-size:12px;">
+            <b>Affected population:</b> {affected_pop}
+        </p>
+        """
+
+        table_label = QLabel()
+        table_label.setTextFormat(Qt.TextFormat.RichText)
+        table_label.setText(table_html)
+        table_label.setWordWrap(True)
+        layout.addWidget(table_label)
+
+        canvas_fig = Figure(figsize=(9, 6))
+        canvas = FigureCanvas(canvas_fig)
+        canvas.setMinimumHeight(430)
+        canvas.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+
+        toolbar = _visible_nav_toolbar(NavigationToolbar(canvas, dialog))
+        layout.addWidget(toolbar)
+        layout.addWidget(canvas, stretch=1)
+
+        ax = canvas_fig.add_subplot(111)
+        ax.hist(ADD_s1_all, bins=80, density=True, alpha=0.6, label='Baseline Scenario')
+        if has_s2:
+            ax.hist(ADD_s2_all, bins=80, density=True, alpha=0.6, label='Control Scenario')
+        ax.set_xlabel('Average Daily Dose (mg/kg·day)')
+        ax.set_ylabel('Probability Density')
+        ax.set_title('Frequency distribution of THMs daily intake')
+        ax.legend(loc='best', fontsize=8)
+        ax.grid(True, alpha=0.3)
+        canvas_fig.tight_layout()
+        canvas.draw_idle()
+
+        dialog.show()
+        # ---------------------------------------------------------------------
+        # 14. Message bar
+        # ---------------------------------------------------------------------
+        self.iface.messageBar().pushMessage(
+            "dbpRisk 2.0",
+            f"ADD calculation complete. Report saved to: {plots_folder}",
+            level=Qgis.MessageLevel.Success,
+            duration=6
+        )
+
+
 
     def show_update_map_call(self):
 
@@ -1614,10 +3455,11 @@ class dbpSimulator:
 
         self.junctions_layer.setDisplayExpression(column_name)
 
-        # Define your HTML map tip
+        unit_key = self._species_unit(species)
+        unit_txt = html.escape(_MSX_UNIT_TEXT.get(unit_key, unit_key.lower()))
         html_tip = f"""
         <table style="font-size:12px;">
-        <tr><td><b>{species}:</b></td><td>[% format_number("{column_name}", 5) %]</td></tr>
+        <tr><td><b>{species}:</b></td><td>[% format_number("{column_name}", 5) %] {unit_txt}</td></tr>
         </table>
         """
         # Set the HTML map tip
@@ -1629,63 +3471,82 @@ class dbpSimulator:
 
         # Show success message
         self.iface.messageBar().clearWidgets()
-        self.iface.messageBar().pushMessage("dbpRisk 2.0", "Map updated!", level=3, duration=4)
+        self.iface.messageBar().pushMessage("dbpRisk 2.0", "Map updated!", level=Qgis.MessageLevel.Success, duration=4)
         self.dockwidget.results_group.setEnabled(True)
 
     def showError(self):
         try:
             self.timer_watch.stop()
-        except Exception as e:
-            QgsMessageLog.logMessage(f"Could not stop timer: {e}", "dbpRisk", Qgis.Warning)
+        except Exception:
+            logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
         self.iface.messageBar().clearWidgets()
 
-        try:
-            import psutil
-            app_name = self.app.lower()
-            for proc in psutil.process_iter(['name']):
-                if (proc.info.get('name') or '').lower() == app_name:
-                    proc.terminate()
-            self.iface.messageBar().pushMessage("dbpRisk 2.0", "dbpSimulator successfully terminated.",
-                                                level=0, duration=2)
-        except Exception:
-            self.iface.messageBar().pushMessage("dbpRisk 2.0", "Error Encountered while running "
-                                                               "script.", level=1, duration=2)
+        # (the old taskkill call used self.app, which is never set, so it always ended here)
+        self.iface.messageBar().pushMessage("dbpRisk 2.0", "Error Encountered while running "
+                                                           "script.", level=Qgis.MessageLevel.Warning, duration=2)
 
     def run_message(self):
-        # Check if Excel path is empty
-        if not self.dockwidget.excel_path.text().strip():
-            self.show_message("Warning", "Please select data source.", button="OK",
-                              icon="Warning")
-            return
+        data_path = self._loaded_sensor_data_path()
 
+        if data_path is None:
+            needs_data = self._sensor_data_patterns()
+            if needs_data:
+                source = "fetch the data from the database" if self.dockwidget.radio_api.isChecked() \
+                    else "press Load Data"
+                self.show_message(
+                    "Warning",
+                    "No sensor data is loaded, but these actions take their pattern from the sensor data:\n\n- "
+                    + "\n- ".join(needs_data) +
+                    f"\n\nTo use them, {source} first. To run without data, change these actions to a "
+                    "constant value (Pattern: None) or a custom pattern file.",
+                    button="OK", icon="Warning")
+                return
+            self.iface.messageBar().pushMessage(
+                "dbpRisk 2.0", "No sensor data loaded: running with the constant values of the scenario "
+                               "(no measured data in the plots).",
+                level=Qgis.MessageLevel.Info, duration=6)
+        else:
+            missing = self._missing_pattern_pairs(data_path)
+            if missing:
+                self.show_message(
+                    "Warning",
+                    f"The scenario uses patterns that are not in the sensor data\n"
+                    f"({os.path.basename(data_path)}):\n\n- " + "\n- ".join(missing) +
+                    "\n\nRename the parameter in the scenario or in the data so they match.",
+                    button="OK", icon="Warning")
+                return
+
+        self._run_data_path = data_path
         QTimer.singleShot(100, self.run_app)  # Delay of 100 ms
         # self.update_plot_buttons()
 
     def run_app(self):
-        # change current directory
+        # change current directory; unload() puts the QGIS one back (see _restore_cwd)
+        if getattr(self, "_saved_cwd", None) is None:
+            self._saved_cwd = os.getcwd()
         os.chdir(self.plugin_dir)
 
-        if not self.import_excel_file_flag:
-            self.populate_multiplication_pattern(self.imported_excel_file)
-            self.import_excel_file_flag = True
         # df = pd.read_excel(self.dockwidget.excel_path.text())
         self.sensor_id = ['dist412', 'dist1268', 'OutChl', 'WTP']
 
         # self.df = pd.read_excel(self.imported_excel_file)
 
-        # Simulation duration
-        # self.t_d = self.dockwidget.simulation_days.value()
-
+        # Simulation duration if it's not in scenario table, use the value from the dockwidget
+        if not hasattr(self, "t_d"):
+            self.t_d = self.dockwidget.simulation_days.value()
         # Monte Carlo simulations
         monte_carlo_simulations = self.dockwidget.monte_carlo_simulations.value()
 
         self.populate_sim_hour()
-        if not hasattr(self, "t_d"):
-            self.t_d = self.dockwidget.simulation_days.value()
+
+        self._pending_species_units = self._scenario_species_units()
+        self._pending_sensor_data = bool(getattr(self, "_run_data_path", None))
+        self._pending_models = (self.network_model, self.reaction_model)
+
         input_parameters = {
             "inpname": self.network_model,  # input name epanet
             "msxname": self.reaction_model,  # msx file
-            "excel_file": self.imported_excel_file,  # excel file
+            "excel_file": getattr(self, "_run_data_path", None),
             "t_d": self.t_d,  # simulation days
             "monte_carlo_simulations": monte_carlo_simulations,  # monte carlo simulation
             "msx_timestep": 300,  # timestep in seconds 300 = 5 minutes
@@ -1712,7 +3573,7 @@ class dbpSimulator:
             "INPUT": json.dumps(input_parameters)
         }
 
-        from PyQt5.QtWidgets import QProgressBar
+        from qgis.PyQt.QtWidgets import QProgressBar
         from qgis.core import QgsProcessingFeedback
 
         self.iface.messageBar().clearWidgets()
@@ -1739,6 +3600,7 @@ class dbpSimulator:
 
         f = QgsProcessingFeedback()
         f.progressChanged.connect(progress_changed)
+        self._sim_feedback = f  # read in handleTaskFinished to show the real error, if any
 
         task = ProcessingTask(
             description="dbpRisk Algorithm",
@@ -1764,29 +3626,14 @@ class dbpSimulator:
         self.tm.addTask(task, priority=1)
 
     def uncertainty_checkbox(self):
-        all_uncertainties_zero = (
-                all((val is None or val == 0) for val in self.msx_uncertainty_list) and
-                all((val is None or val == 0) for val in self.demand_uncertainty_list)
-        )
-        if not all_uncertainties_zero:
-            self.dockwidget.uncertainty_checkbox.setEnabled(True)
-        else:
-            self.dockwidget.uncertainty_checkbox.setEnabled(False)
+        has_uncertainty = self._results_have_uncertainty()
+        self.dockwidget.uncertainty_checkbox.setEnabled(has_uncertainty)
+        if not has_uncertainty:
+            self.dockwidget.uncertainty_checkbox.setChecked(False)
+        self.ignore_upper_lowerbound()
 
-    def update_plot_species_unc_state(self, checked):
-        all_uncertainties_zero = (
-                all((val is None or val == 0) for val in self.msx_uncertainty_list) and
-                all((val is None or val == 0) for val in self.demand_uncertainty_list)
-        )
-        selected_species = self.dockwidget.sim_multi_model_species.checkedItems()
-        selected_species = len(selected_species) == 1
-        if checked and not all_uncertainties_zero and selected_species:
-            self.dockwidget.plot_species_unc.setChecked(self.prev_plot_species_unc_state)
-            self.dockwidget.plot_species_unc.setEnabled(True)
-        else:
-            self.prev_plot_species_unc_state = self.dockwidget.plot_species_unc.isChecked()
-            self.dockwidget.plot_species_unc.setEnabled(False)
-            self.dockwidget.plot_species_unc.setChecked(False)
+    def update_plot_species_unc_state(self, checked=None):
+        self.refresh_results_options()
 
     def plot_all(self):
         # if plot_species_nodes is checked
@@ -1804,19 +3651,18 @@ class dbpSimulator:
     def plot_sensorlocations(self):
 
         mes = self.mes
-        sensor_id = ['dist412', 'dist1268', 'OutChl', 'WTP']
-
-        sensor_index = []
-        for sen_id in sensor_id:
-            sensor_index.append(self.node_id.index(sen_id) + 1)
-        sensor_description = ['DMA_DP3', 'DMA_inlet', 'Tank_outlet', 'DWTP_outlet']
+        if not self._sensor_plot_ready():
+            return
+        sensor_nodes = self._sensor_nodes_in_results()
+        sensor_index = [self.node_id.index(node) + 1 for node, _location in sensor_nodes]
+        sensor_description = [location for _node, location in sensor_nodes]
         selected_species = self.dockwidget.sim_multi_model_species.checkedItems()
         if selected_species:
             species_index = []
             for sen_id in selected_species:
                 species_index.append(self.species_names_function.index(sen_id) + 1)
             canvas = self.plot_data(mes, [self.results], sensor_index, species_index, selected_species,
-                                    sensor_description, f"")
+                                    sensor_description, f"", show_measured=self._show_measured_fcl())
             self.create_dock_widget_with_plot(canvas)
 
     def plot_uncertainties(self):
@@ -1825,20 +3671,16 @@ class dbpSimulator:
         sensor_ids = []
         sensor_description = None
         if self.dockwidget.plot_species_locations.isChecked():
-            sensor_id = ['dist412', 'dist1268', 'OutChl', 'WTP']
-            for sen_id in sensor_id:
-                sensor_index.append(self.node_id.index(sen_id) + 1)
-            sensor_description = ['DMA_DP3', 'DMA_inlet', 'Tank_outlet', 'DWTP_outlet']
-        elif self.dockwidget.plot_species_nodes.isChecked():
-            selected_features = self.junctions_layer.selectedFeatures()
-            if not selected_features:
-                self.show_message("Warning", "Please select nodes from the map to plot results.", button="OK",
-                                  icon="Warning")
+            if not self._sensor_plot_ready():
                 return
-            for i, feature in enumerate(selected_features):
-                # Todo: Change for more plots
-                sensor_ids.append(feature['id'])
-                sensor_index.append(self.node_id.index(feature['id']) + 1)
+            sensor_nodes = self._sensor_nodes_in_results()
+            sensor_index = [self.node_id.index(node) + 1 for node, _location in sensor_nodes]
+            sensor_description = [location for _node, location in sensor_nodes]
+        elif self.dockwidget.plot_species_nodes.isChecked():
+            sensor_ids = self._selected_result_nodes()
+            if not sensor_ids:
+                return
+            sensor_index = [self.node_id.index(nid) + 1 for nid in sensor_ids]
             sensor_description = sensor_ids
         else:
             self.show_message("Warning", "Please select sensor locations or nodes to plot.", button="OK",
@@ -1851,32 +3693,178 @@ class dbpSimulator:
                 species_index.append(self.species_names_function.index(sen_id) + 1)
             # canvas = self.sim.plot_data(mes, [self.results], sensor_index, species_index, selected_species, sensor_description, f"")
             canvas = self.plot_data_with_uncertainty(mes, sensor_index, species_index, selected_species,
-                                                     sensor_description, f"")
+                                                     sensor_description, f"",
+                                                     show_measured=self._show_measured_fcl())
             self.create_dock_widget_with_plot(canvas)
 
+    def _show_measured_fcl(self):
+        checkbox = getattr(self.dockwidget, "plot_measured_fcl", None)
+        return bool(self.mes) and checkbox is not None and checkbox.isChecked()
+
+    def update_measured_fcl_option(self):
+        checkbox = getattr(self.dockwidget, "plot_measured_fcl", None)
+        if checkbox is None:
+            return
+        has_measured = bool(self.mes)
+        if checkbox.isEnabled():
+            self._measured_fcl_wanted = checkbox.isChecked()
+        checkbox.setEnabled(has_measured)
+        checkbox.setChecked(has_measured and self._measured_fcl_wanted)
+        checkbox.setToolTip(
+            "Show the measured free chlorine (FCL) of the sensor data on the plots\n"
+            "(sensor locations, and selected nodes that carry a sensor)." if has_measured else
+            "No measured FCL: the simulation ran without sensor data (Load Data before Run), "
+            "or the data has no FCL.")
+
+    def _sensor_nodes_in_results(self):
+        """Sensor nodes (node, sensor location) that are in the network of the results."""
+        node_ids = set(map(str, getattr(self, "node_id", None) or []))
+        return [(node, location) for node, location in SENSOR_NODES if node in node_ids]
+
+    def _sensor_plot_block_reason(self):
+        if getattr(self, "results", None) is None or not getattr(self, "node_id", None):
+            return "Run a simulation first."
+        if not getattr(self, "results_sensor_data", False):
+            return ("This simulation ran without sensor data: the sensor locations need the sensor data.\n"
+                    "Load Data (or fetch it from the database) and run again, or plot Selected nodes.")
+        if not self._sensor_nodes_in_results():
+            return ("The sensor locations (" + ", ".join(node for node, _loc in SENSOR_NODES) +
+                    ") are not nodes of this network. Plot Selected nodes instead.")
+        return None
+
+    def _sensor_plot_ready(self):
+        reason = self._sensor_plot_block_reason()
+        if reason:
+            self.show_message("Warning", reason, button="OK", icon="Warning")
+            return False
+        return True
+
+    def _selected_result_nodes(self):
+        selected = self._selected_node_ids()
+        if not selected:
+            self.show_message("Warning", "Please select nodes (junctions, tanks or reservoirs) on the map "
+                                         "to plot results.", button="OK", icon="Warning")
+            return []
+        in_results = set(map(str, self.node_id or []))
+        nodes = [nid for nid in selected if nid in in_results]
+        if not nodes:
+            self.show_message("Warning", "The selected nodes are not in these results "
+                                         "(run the simulation for this network first).",
+                              button="OK", icon="Warning")
+        elif len(nodes) < len(selected):
+            skipped = [nid for nid in selected if nid not in in_results]
+            self.iface.messageBar().pushMessage("dbpRisk 2.0", f"Not in the results, skipped: {', '.join(skipped[:10])}",
+                                                level=Qgis.MessageLevel.Warning, duration=5)
+        return nodes
+
+    def _results_have_uncertainty(self):
+        return len(getattr(self, "MSX_comps", None) or []) > 1
+
+    def _set_plot_unc_available(self, available):
+        unc = self.dockwidget.plot_species_unc
+        was_available = getattr(self, "_plot_unc_available", False)
+        if available:
+            if not was_available:
+                unc.setChecked(self.prev_plot_species_unc_state)
+            unc.setEnabled(True)
+        else:
+            if was_available:
+                self.prev_plot_species_unc_state = unc.isChecked()
+            unc.setEnabled(False)
+            unc.setChecked(False)
+        self._plot_unc_available = available
+
+    def refresh_results_options(self, *_args):
+        dw = self.dockwidget
+        if dw is None:
+            return
+        checked_species = dw.sim_multi_model_species.checkedItems()
+        species_chosen = bool(checked_species)
+
+        # Sensors / Selected nodes
+        sensors = dw.plot_species_locations
+        reason = self._sensor_plot_block_reason()
+        if reason and sensors.isChecked():
+            dw.plot_species_nodes.setChecked(True)  # the radio buttons are exclusive
+        sensors.setEnabled(species_chosen and reason is None)
+        sensors.setToolTip(reason or "Plot at the sensor locations: " +
+                           ", ".join(loc for _node, loc in self._sensor_nodes_in_results()))
+        dw.plot_species_nodes.setEnabled(species_chosen)
+        dw.plot.setEnabled(species_chosen)
+
+        # Measured FCL
+        self.update_measured_fcl_option()
+
+        # plot Uncertainty: one species, uncertainty runs in the results
+        mode_chosen = sensors.isChecked() or dw.plot_species_nodes.isChecked()
+        self._set_plot_unc_available(self._results_have_uncertainty() and len(checked_species) == 1
+                                     and mode_chosen)
+        dw.plot_species_unc.setToolTip("" if self._results_have_uncertainty() else
+                                       "No uncertainty in these results (set an uncertainty in the scenario).")
+
+        # map Uncertainty / upper-lower bound
+        self.uncertainty_checkbox()
+
+    @staticmethod
+    def _measured_location(name):
+        """Sensor location of the measured data for a plotted node/location ('WTP' -> 'DWTP_outlet')."""
+        return _NODE_TO_SENSOR.get(str(name), str(name))
+
+    def _species_unit(self, species_name):
+        override = (self.results_species_units or {}).get(species_name)
+        if override:
+            return override
+        try:
+            return _msx_unit_key(self.MSXunits[self.soeciesnamesmsx.index(species_name)])
+        except (AttributeError, TypeError, ValueError, IndexError):
+            return ""
+
+    def _scenario_species_units(self):
+        found = {}
+        custom_files = self.custom_pattern_file_path_list
+        for i, input_type in enumerate(self.scenario_input_type_list):
+            if input_type != 1:
+                continue
+            species = str(self.species_list[i] or "").strip()
+            if species.upper() not in NOM_SPECIES or species in found:
+                continue
+            custom = custom_files[i] if i < len(custom_files) else None
+            unit = surrogate_unit(custom) or surrogate_unit(self.multiplication_pattern_list[i])
+            if unit:
+                found[species] = unit
+        if found:
+            shared = next(iter(found.values()))
+            for species in (getattr(self, "msx_species", None) or []):
+                if str(species).upper() in NOM_SPECIES and species not in found:
+                    found[species] = shared
+        return found
+
     def create_dock_widget_with_plot(self, canvas):
-        self.dock_plots = uic.loadUi('dbp_plots_dockwidget.ui')
+        self.dock_plots = uic.loadUi(os.path.join(self.plugin_dir, 'dbp_plots_dockwidget.ui'))
+        # 'dbp' in the name keeps the plot panel visible in focus mode
+        self.dock_plots.setObjectName('dbp_plots_dockwidget')
+        _apply_theme(self.dock_plots, full=True)
         try:
             self.dock_plots.close()
-        except Exception as e:
-            QgsMessageLog.logMessage(f"Could not close existing plots dock: {e}", "dbpRisk", Qgis.Warning)
+        except Exception:
+            logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
 
-        self.dock_plots.setAllowedAreas(Qt.RightDockWidgetArea | Qt.LeftDockWidgetArea)
+        self.dock_plots.setAllowedAreas(Qt.DockWidgetArea.RightDockWidgetArea | Qt.DockWidgetArea.LeftDockWidgetArea)
         # Add the matplotlib canvas and toolbar to the 'plots' QWidget using a grid layout
 
         canvas.figure.subplots_adjust(left=0.15, bottom=0.05)
         fig_h_px = int(canvas.figure.get_size_inches()[1] * canvas.figure.get_dpi())
 
         # Keep vertical size fixed and scroll instead of squishing
-        canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        canvas.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         canvas.setMinimumWidth(450)
         canvas.setMinimumHeight(400)
         canvas.setMaximumHeight(fig_h_px)
         canvas.figure.tight_layout()
-        nav_bar = NavigationToolbar(canvas, self.dock_plots)
+        nav_bar = _visible_nav_toolbar(NavigationToolbar(canvas, self.dock_plots))
 
         tb = nav_bar.findChild(QToolBar) or nav_bar
-        tb.setToolButtonStyle(Qt.ToolButtonIconOnly)
+        tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         tb.setIconSize(QSize(20, 20))
         tb.setMovable(False)
 
@@ -1916,7 +3904,7 @@ class dbpSimulator:
                 self.iface.messageBar().pushMessage(
                     "Save as PDF: ",
                     f'Successfully saved to <a href="file:///{file_path}">{file_path}</a>',
-                    level=3,
+                    level=Qgis.MessageLevel.Success,
                     duration=5,
                 )
 
@@ -1925,7 +3913,7 @@ class dbpSimulator:
 
         # Add the dock widget to QGIS above the layers panel
         self.dock_plots.visibilityChanged.connect(lambda visible: self.adjust_canvas_layout(canvas, visible))
-        self.iface.addDockWidget(Qt.RightDockWidgetArea, self.dock_plots)
+        self.iface.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.dock_plots)
         self.iface.mainWindow().tabifyDockWidget(self.layers_panel, self.dock_plots)
 
         # Ensure the dock widget is displayed
@@ -1938,18 +3926,11 @@ class dbpSimulator:
 
     def plot_results(self):
         mes = self.mes
-        selected_features = self.junctions_layer.selectedFeatures()
-        # if no selected features, stop and prompt the user to select nodes
-        if not selected_features:
-            self.show_message("Warning", "Please select nodes from the map to plot results.", button="OK",
-                              icon="Warning")
+        # junctions, tanks and reservoirs selected on the map
+        sensor_ids = self._selected_result_nodes()
+        if not sensor_ids:
             return
-        sensor_index = []
-        sensor_ids = []
-        for i, feature in enumerate(selected_features):
-            # Todo: Change for more plots
-            sensor_ids.append(feature['id'])
-            sensor_index.append(self.node_id.index(feature['id']) + 1)
+        sensor_index = [self.node_id.index(nid) + 1 for nid in sensor_ids]
 
         # sensor_description = ['DMA_DP3', 'DMA_inlet', 'Tank_outlet', 'DWTP_outlet']
         sensor_description = sensor_ids
@@ -1960,26 +3941,26 @@ class dbpSimulator:
                 species_index.append(self.species_names_function.index(sen_id) + 1)
             canvas = self.plot_data(mes, [self.results], sensor_index, species_index, selected_species,
                                     sensor_description, "",
-                                    show_measured=False)
+                                    show_measured=self._show_measured_fcl())
             self.create_dock_widget_with_plot(canvas)
 
     def showYesNoMessage(self, title, msg, yesMethod, noMethod, icon):
         msgBox = QMessageBox()
         if icon == 'Warning':
-            msgBox.setIcon(QMessageBox.Warning)
+            msgBox.setIcon(QMessageBox.Icon.Warning)
         if icon == 'Info':
-            msgBox.setIcon(QMessageBox.Information)
+            msgBox.setIcon(QMessageBox.Icon.Information)
         msgBox.setWindowTitle(title)
         msgBox.setText(msg)
-        msgBox.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
-        # msgBox.setWindowFlags(Qt.CustomizeWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowCloseButtonHint)
-        buttonY = msgBox.button(QMessageBox.Yes)
+        msgBox.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        # msgBox.setWindowFlags(Qt.WindowType.CustomizeWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.WindowCloseButtonHint)
+        buttonY = msgBox.button(QMessageBox.StandardButton.Yes)
         buttonY.setText('OK')
         buttonY.clicked.connect(yesMethod)
-        buttonNo = msgBox.button(QMessageBox.No)
+        buttonNo = msgBox.button(QMessageBox.StandardButton.No)
         buttonNo.clicked.connect(noMethod)
         buttonNo.setText('Cancel')
-        msgBox.exec_()
+        msgBox.exec()
 
     def populate_model_files(self, subfolder, extension, exclude_suffix, target_combobox):
         folder_path = os.path.join(self.plugin_dir, "data", subfolder)
@@ -2112,7 +4093,7 @@ class dbpSimulator:
         close_button.clicked.connect(dialog.accept)
         layout.addWidget(close_button)
 
-        dialog.exec_()
+        dialog.exec()
 
     # Deprecated  TODO: Remove in future versions
     # def open_data_folder(self):
@@ -2133,14 +4114,18 @@ class dbpSimulator:
     #         self.show_message("Error", f"Failed to open folder:\n{e}", button="OK", icon="Warning")
 
     def show_data_manager_dialog(self):
-        from PyQt5 import QtWidgets, uic
-        from PyQt5.QtWidgets import QDialog, QTreeView, QMessageBox, QFileSystemModel
-        from PyQt5.QtCore import QDir
-
+        from qgis.PyQt import QtWidgets, uic
+        from qgis.PyQt.QtWidgets import QDialog, QTreeView, QMessageBox
+        try:  # Qt6: QFileSystemModel moved from QtWidgets to QtGui
+            from qgis.PyQt.QtGui import QFileSystemModel
+        except ImportError:
+            from qgis.PyQt.QtWidgets import QFileSystemModel
+        from qgis.PyQt.QtCore import QDir
         dialog = QDialog(self.dockwidget)
 
         ui_path = os.path.join(self.plugin_dir, 'dbp_data_manager_dialog.ui')
         uic.loadUi(ui_path, dialog)
+        _apply_theme(dialog, full=True)
 
         file_model = QFileSystemModel()
         file_model.setRootPath(QDir.rootPath())
@@ -2167,7 +4152,8 @@ class dbpSimulator:
             if not path:
                 QMessageBox.warning(dialog, 'No file', 'Please select a file.')
                 return
-            webbrowser.open(pathlib.Path(path).absolute().as_uri())
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(path)):
+                QMessageBox.warning(dialog, 'Open file', f'No application is associated with:\n{path}')
 
         def delete_file():
             path = get_selected_file()
@@ -2178,10 +4164,10 @@ class dbpSimulator:
                 dialog,
                 'Delete File',
                 f'Are you sure you want to delete:\n{path}?',
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.No,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
             )
-            if reply == QMessageBox.Yes:
+            if reply == QMessageBox.StandardButton.Yes:
                 try:
                     os.remove(path)
                 except Exception as e:
@@ -2198,16 +4184,37 @@ class dbpSimulator:
             default_value = self.parameter_defaults[selected_param]
             self.dockwidget.chem_parameter_value.setValue(default_value)
 
+    def _data_gate_open(self):
+        return bool(getattr(self, "_models_loaded", False) and getattr(self, "_sensor_data_ready", False))
+
+    def _set_sensor_data_ready(self, ready):
+        self._sensor_data_ready = bool(ready)
+        self._update_data_gate()
+
+    def _update_data_gate(self):
+        """Scenario Builder and Run Simulation are usable only after Load models and a successful Load Data."""
+        if self.dockwidget is None:
+            return
+        open_ = self._data_gate_open()
+        gb = getattr(self.dockwidget, "groupBox_3", None)
+        tip = "" if open_ else "Load the models and press Load Data first."
+        if gb is not None:
+            gb.setEnabled(open_)
+            gb.setToolTip(tip)
+        self.dockwidget.run_simulation.setToolTip(tip)
+        self.update_scenario_buttons()
+
     def update_scenario_buttons(self):
         """
         Enables 'export_scenario' and 'run_simulation' buttons only if scenario_table has rows.
         """
         has_rows = self.dockwidget.scenario_table.rowCount() > 0
+        can_run = has_rows and self._data_gate_open()
         self.dockwidget.export_scenario.setEnabled(has_rows)
-        self.dockwidget.run_simulation.setEnabled(has_rows)
-        self.dockwidget.label_sim_days.setEnabled(has_rows)
-        self.dockwidget.simulation_days.setEnabled(has_rows)
-        self.dockwidget.monte_carlo_simulations.setEnabled(has_rows)
+        self.dockwidget.run_simulation.setEnabled(can_run)
+        self.dockwidget.label_sim_days.setEnabled(can_run)
+        self.dockwidget.simulation_days.setEnabled(can_run)
+        self.dockwidget.monte_carlo_simulations.setEnabled(can_run)
         self.dockwidget.delete_action.setEnabled(has_rows)
         self.dockwidget.clear_scenario.setEnabled(has_rows)
         self.dockwidget.label_monte_carlo.setEnabled(has_rows)
@@ -2217,27 +4224,7 @@ class dbpSimulator:
         """
         Enables plot buttons only if at least one species is checked.
         """
-        checked_items = self.dockwidget.sim_multi_model_species.checkedItems()
-        enabled = bool(checked_items)
-
-        self.dockwidget.plot.setEnabled(enabled)
-        self.dockwidget.plot_species_nodes.setEnabled(enabled)
-        self.dockwidget.plot_species_locations.setEnabled(enabled)
-        # self.dockwidget.plot_species_unc.setEnabled(enabled)
-        all_uncertainties_zero = (
-                all((val is None or val == 0) for val in self.msx_uncertainty_list) and
-                all((val is None or val == 0) for val in self.demand_uncertainty_list)
-        )
-        selected_species = self.dockwidget.sim_multi_model_species.checkedItems()
-        selected_species = len(selected_species) == 1
-        checked = self.dockwidget.plot_species_locations.isChecked() or self.dockwidget.plot_species_nodes.isChecked()
-        if not all_uncertainties_zero and selected_species and checked:
-            self.dockwidget.plot_species_unc.setChecked(self.prev_plot_species_unc_state)
-            self.dockwidget.plot_species_unc.setEnabled(True)
-        else:
-            self.prev_plot_species_unc_state = self.dockwidget.plot_species_unc.isChecked()
-            self.dockwidget.plot_species_unc.setEnabled(False)
-            self.dockwidget.plot_species_unc.setChecked(False)
+        self.refresh_results_options()
 
     def export_species_hour_to_excel(self, selected_species, hour):
         target_seconds = hour * 3600
@@ -2307,6 +4294,7 @@ class dbpSimulator:
         self.dockwidget.sim_hour.setMaximum(total_hours)
 
     def on_network_model_changed(self, index):
+
         combo = self.dockwidget.network_models
         browse_text = "IMPORT FILE"
 
@@ -2317,7 +4305,7 @@ class dbpSimulator:
 
             # If user cancels
             if not self.model_file_path:
-                combo.setCurrentIndex(0)  # Reset to first item (assumed to be blank)
+                combo.setCurrentIndex(0)
                 return
 
             file_name = os.path.basename(self.model_file_path)
@@ -2325,14 +4313,14 @@ class dbpSimulator:
             # Check if file already exists in combo box
             if combo.findText(file_name) != -1:
                 self.show_message("Warning", f"'{file_name}' already exists in the model list.", button="OK",
-                                  icon="Warning")
-                combo.setCurrentIndex(0)  # Reset to blank if duplicate
-                return  # Exit early
+                                icon="Warning")
+                combo.setCurrentIndex(0)
+                return
 
             internal_path = os.path.join(self.plugin_dir, 'data', 'network_models', file_name)
 
-            # Copy to plugin directory
-            shutil.copy(self.model_file_path, internal_path)
+            if os.path.normpath(self.model_file_path) != os.path.normpath(internal_path):
+                shutil.copy(self.model_file_path, internal_path)
 
             # Insert and select
             combo.insertItem(combo.count() - 1, file_name)
@@ -2474,10 +4462,14 @@ class dbpSimulator:
             self.show_message("Warning", f"Hydraulic model file not found:\n{model_path}", button="OK", icon="Warning")
             return
 
-        try:
-            webbrowser.open(pathlib.Path(model_path).absolute().as_uri())
-        except Exception as e:
-            self.show_message("Error", f"Could not open file:\n{e}", button="OK", icon="Critical")
+        self._open_with_default_app(model_path)
+
+    def _open_with_default_app(self, path, hint=""):
+        """Open a file with the application the operating system associates with it (no subprocess)."""
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(path)):
+            self.show_message("Error", f"Could not open the file:\n{path}\n\n"
+                              "No application is associated with this file type." + hint,
+                              button="OK", icon="Critical")
 
     def open_reaction_model_in_notepad(self):
         selected_model = self.dockwidget.reaction_models.currentText()
@@ -2491,10 +4483,7 @@ class dbpSimulator:
             self.show_message("Warning", f"Reaction model file not found:\n{model_path}", button="OK", icon="Warning")
             return
 
-        try:
-            webbrowser.open(pathlib.Path(model_path).absolute().as_uri())
-        except Exception as e:
-            self.show_message("Error", f"Could not open file:\n{e}", button="OK", icon="Critical")
+        self._open_with_default_app(model_path)
 
     def open_network_model_in_epanet(self):
         selected_model = self.dockwidget.network_models.currentText()
@@ -2508,15 +4497,8 @@ class dbpSimulator:
             self.show_message("Warning", f"Hydraulic model file not found:\n{model_path}", button="OK", icon="Warning")
             return
 
-        try:
-            webbrowser.open(pathlib.Path(model_path).absolute().as_uri())
-        except Exception as e:
-            self.show_message(
-                "Error",
-                f"Could not open the model file with its associated application:\n{e}\n\n"
-                "If EPANET is installed but not set as the default application for .inp files, "
-                "associate the extension with EPANET in Windows and try again.",
-                button="OK", icon="Critical")
+        self._open_with_default_app(
+            model_path, "\n\nIf EPANET is installed, set it as the default application for .inp files.")
 
     def override_timeduration(self):
         if self.dockwidget.override_time_checkbox.isChecked():
@@ -2661,7 +4643,7 @@ class dbpSimulator:
         close_button.clicked.connect(dialog.accept)
         layout.addWidget(close_button)
 
-        dialog.exec_()
+        dialog.exec()
 
     # Python
     def populate_multiplication_pattern_async(self, file_path):
@@ -2675,14 +4657,23 @@ class dbpSimulator:
             if hasattr(self, "iface"):
                 self.iface.messageBar().pushMessage("dbpRisk 2.0",
                                                     f"File not found: {file_path}",
-                                                    level=Qgis.Warning, duration=5)
+                                                    level=Qgis.MessageLevel.Warning, duration=5)
             return
 
         task = PopulatePatternTask(file_path, self)
         QgsApplication.taskManager().addTask(task)
 
     def run(self):
-        """Run method that loads and starts the plugin"""
+        """Run method that loads and starts the plugin (or closes it if it is already open)"""
+        if self.pluginIsActive and self.dockwidget is not None and self.dockwidget.isVisible():
+            # Second click on the toolbar icon: close dbpRisk; onClosePlugin restores QGIS
+            self.dockwidget.close()
+            return
+        try:
+            self.main_action.setChecked(True)
+        except Exception:
+            logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
+        self._install_restart_confirmation()
         self.hide_toolbars_and_panels()
         self.hide_btn.setChecked(True)
         if not self.pluginIsActive:
@@ -2694,8 +4685,8 @@ class dbpSimulator:
             if self.dockwidget is None:
                 # Create the dockwidget (after translation) and keep reference
                 self.dockwidget = dbpSimulatorDockWidget()
-                self.imported_excel_file = os.path.join(self.plugin_dir, 'data', 'ts_data', 'sensors_data.xlsx')
-                self.dockwidget.excel_path.setText(self.imported_excel_file)
+                self.imported_excel_file = self._default_sensor_data_file()
+                self.dockwidget.excel_path.setText(self.imported_excel_file or "")
 
                 self.populate_model_files(
                     subfolder="network_models",
@@ -2710,17 +4701,26 @@ class dbpSimulator:
                     exclude_suffix="_temp.msx",
                     target_combobox=self.dockwidget.reaction_models
                 )
-                self.dockwidget.loadexcel.clicked.connect(lambda: self.import_excel_file(lbl_browse))
+                self.dockwidget.loadexcel.clicked.connect(lambda: self.import_excel_file(lbl_browse,0))
+                self.dockwidget.loadexcel_2.clicked.connect(lambda: self.import_excel_file(lbl_browse_1,2))
+                self.dockwidget.loadexcel_3.clicked.connect(lambda: self.import_excel_file(lbl_browse_2,3))
+                self.dockwidget.network_models.currentTextChanged.connect(self.update_booster_inputs_note)
+                
                 self.dockwidget.loadmodels.clicked.connect(self.load_models)
                 self.dockwidget.insert_action.clicked.connect(self.update_scenario_list)
                 self.dockwidget.delete_action.clicked.connect(self.scenario_delete)
                 self.dockwidget.run_simulation.clicked.connect(self.run_message)
                 self.dockwidget.plot.clicked.connect(self.plot_all)
-                self.dockwidget.plot_species_locations.toggled.connect(self.update_plot_species_unc_state)
+                self.dockwidget.plot_species_locations.toggled.connect(self.refresh_results_options)
+                self.dockwidget.plot_species_nodes.toggled.connect(self.refresh_results_options)
                 self.dockwidget.plot_species_nodes.clicked.connect(self.update_plot_species_unc_state)
                 self.dockwidget.all_nodes_injection.clicked.connect(self.update_node_id_enable)
                 self.dockwidget.override_time_checkbox.clicked.connect(self.override_timeduration)
                 self.dockwidget.load_sensor_data.clicked.connect(self.import_sensor_data)
+                self.dockwidget.viewtimeseries.clicked.connect(lambda: self.view_time_series(api_flag=True))
+                self.dockwidget.viewtimeseries_1.clicked.connect(lambda: self.view_time_series(api_flag=False))
+                self.dockwidget.radio_api.toggled.connect(self.updatedatasourceui)
+                self.dockwidget.radio_excel.toggled.connect(self.updatedatasourceui)
                 self.dockwidget.simulation_days.valueChanged.connect(self.override_timeduration)
                 self.dockwidget.uncertainty_hydr_parameter.valueChanged.connect(self.monte_carlo_change)
                 self.dockwidget.all_nodes_initial.clicked.connect(self.update_node_id_enable_initial)
@@ -2736,6 +4736,12 @@ class dbpSimulator:
                 self.dockwidget.chemical_parameters.currentIndexChanged.connect(self.set_default_parameter_value)
                 self.dockwidget.sim_multi_model_species.checkedItemsChanged.connect(self.update_plot_buttons)
                 # self.dockwidget.samplings_checkbox.setEnabled(False)
+                self.dockwidget.calculate_risk_h.clicked.connect(self.on_calculate_risk_h)
+                self.dockwidget.export_results_button3.clicked.connect(lambda: self.save_excel_as(1))  
+                self.dockwidget.calculate_m.clicked.connect(self.on_calculate_m)
+                self.dockwidget.api_settings.clicked.connect(self.open_api_settings_dialog)
+                self.dockwidget.storeexcel1.clicked.connect(self.save_excel_as)
+
 
                 self.dockwidget.network_models.activated.connect(self.on_network_model_changed)
                 self.dockwidget.reaction_models.activated.connect(self.on_reaction_model_changed)
@@ -2747,6 +4753,9 @@ class dbpSimulator:
 
                 self.dockwidget.hour_min_max.currentIndexChanged.connect(self.ignore_hours)
                 self.dockwidget.uncertainty_checkbox.clicked.connect(self.ignore_upper_lowerbound)
+
+                self.setup_map_classification_widgets()
+                self.update_measured_fcl_option()
 
                 # ----------------  Editable, searchable QComboBox for Hydraulic and Reaction Models ----------------
                 # Make QComboBox editable
@@ -2762,10 +4771,10 @@ class dbpSimulator:
                 msx_files = [f for f in os.listdir(msx_folder) if f.endswith('.msx') and not f.endswith('_temp.msx')]
 
                 completer = QCompleter(inp_files)
-                completer.setCaseSensitivity(Qt.CaseInsensitive)
+                completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
 
                 msx_completer = QCompleter(msx_files)
-                msx_completer.setCaseSensitivity(Qt.CaseInsensitive)
+                msx_completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
 
                 self.dockwidget.network_models.setCompleter(completer)
                 self.dockwidget.reaction_models.setCompleter(msx_completer)
@@ -2790,7 +4799,7 @@ class dbpSimulator:
 
                 # Set completer for custom pattern
                 pattern_completer = QCompleter(pattern_files)
-                pattern_completer.setCaseSensitivity(Qt.CaseInsensitive)
+                pattern_completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
 
                 self.dockwidget.custom_pattern_file.setCompleter(pattern_completer)
 
@@ -2823,10 +4832,10 @@ class dbpSimulator:
                 tool_button = self.dockwidget.hydraulic_model_button
 
                 # Set main icon (Information)
-                info_icon = QIcon(os.path.join(self.plugin_dir, 'images', 'icons8-info-50.png'))
+                info_icon = QIcon(os.path.join(self.plugin_dir, 'images', 'theme', 'info.svg'))
                 tool_button.setIcon(info_icon)
-                tool_button.setPopupMode(QToolButton.MenuButtonPopup)  # Makes icon and arrow clickable separately
-                tool_button.setToolButtonStyle(Qt.ToolButtonIconOnly)  # Show only icon
+                tool_button.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)  # Makes icon and arrow clickable separately
+                tool_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)  # Show only icon
 
                 injection_help_button = self.dockwidget.type_of_injection_help
                 injection_help_button.setIcon(info_icon)
@@ -2847,7 +4856,7 @@ class dbpSimulator:
                 menu.addAction(action_epanet)
 
                 # Action 3 - Notepad
-                action_notepad = QAction(QIcon(os.path.join(self.plugin_dir, 'images', 'notepad-icon.png')), "Notepad",
+                action_notepad = QAction(QIcon(os.path.join(self.plugin_dir, 'images', 'theme', 'notepad.svg')), "Notepad",
                                          self.iface.mainWindow())
                 action_notepad.triggered.connect(self.open_network_model_in_notepad)
                 menu.addAction(action_notepad)
@@ -2866,10 +4875,10 @@ class dbpSimulator:
                 reaction_button = self.dockwidget.reaction_model_button
 
                 # Set main icon (Information)
-                info_icon = QIcon(os.path.join(self.plugin_dir, 'images', 'icons8-info-50.png'))
+                info_icon = QIcon(os.path.join(self.plugin_dir, 'images', 'theme', 'info.svg'))
                 reaction_button.setIcon(info_icon)
-                reaction_button.setPopupMode(QToolButton.MenuButtonPopup)
-                reaction_button.setToolButtonStyle(Qt.ToolButtonIconOnly)
+                reaction_button.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+                reaction_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
 
                 # Create the dropdown menu
                 reaction_menu = QMenu(reaction_button)
@@ -2880,7 +4889,7 @@ class dbpSimulator:
                 reaction_menu.addAction(action_info)
 
                 # Action 2 - Notepad
-                action_notepad = QAction(QIcon(os.path.join(self.plugin_dir, 'images', 'notepad-icon.png')), "Notepad",
+                action_notepad = QAction(QIcon(os.path.join(self.plugin_dir, 'images', 'theme', 'notepad.svg')), "Notepad",
                                          self.iface.mainWindow())
                 action_notepad.triggered.connect(self.open_reaction_model_in_notepad)
                 reaction_menu.addAction(action_notepad)
@@ -2904,29 +4913,634 @@ class dbpSimulator:
 
             # show the dockwidget
             # TODO: fix to allow choice of dock location
-            self.iface.addDockWidget(Qt.LeftDockWidgetArea, self.dockwidget)
+            from qgis.PyQt.QtCore import QDate
+            self.iface.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.dockwidget)
 
             lbl_browse = self.dockwidget.excel_path
+            lbl_browse_1 = self.dockwidget.excel_path_2
+            lbl_browse_2 = self.dockwidget.excel_path_3
+
+            self.setup_booster_inputs()
 
             self.dockwidget.show()
+
+            today = QDate.currentDate()
+            self.dockwidget.end_date.setDate(today)
+            self.dockwidget.start_date.setDate(today.addDays(-7))
+
             self.gb = getattr(self.dockwidget, "groupBox_3", None)
-            if self.gb:
-                self.gb.setEnabled(False)
+            self._update_data_gate()
+
+            self.dockwidget.show()
 
         self.layers_panel = self.iface.mainWindow().findChild(QDockWidget, "Layers")
-        self.iface.addDockWidget(Qt.RightDockWidgetArea, self.layers_panel)
+        if self.layers_panel is not None and self._layers_panel_area is None:
+            # remember where the Layers panel was, to put it back when dbpRisk closes
+            self._layers_panel_area = self.main_window.dockWidgetArea(self.layers_panel)
+        self.iface.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.layers_panel)
         self.layers_panel.show()
         try:
             self.dockwidget.show()
-        except Exception as e:
-            QgsMessageLog.logMessage(f"Could not show dock widget: {e}", "dbpRisk", Qgis.Warning)
+        except Exception:
+            logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
         # self.iface.mainWindow().menuBar().setVisible(False)
 
+    def _selected_model_names(self):
+        return (self.dockwidget.network_models.currentText(), self.dockwidget.reaction_models.currentText())
+
     def import_sensor_data(self):
-        self.populate_multiplication_pattern_async(self.imported_excel_file)
-        self.import_excel_file_flag = True
-        if self.gb:
-            QTimer.singleShot(0, lambda: self.gb.setEnabled(True))
+        # Load Data also loads the selected models first, when they are not loaded yet or another
+        # network / reaction model was chosen since, so one click is enough
+        if not self._models_loaded or getattr(self, "_loaded_model_names", None) != self._selected_model_names():
+            self.load_models()
+            if not self._models_loaded or self._loaded_model_names != self._selected_model_names():
+                return  # load_models() already told the user what is wrong
+        # Scenario Builder and Run are enabled again by PopulatePatternTask when the data loaded
+        self._set_sensor_data_ready(False)
+        if self.dockwidget.radio_api.isChecked():
+            self.fetch_data_from_db()
+        else:
+            if not self.imported_excel_file:
+                self.iface.messageBar().pushMessage("dbpRisk 2.0", "Select an Excel file first.",
+                                                    level=Qgis.MessageLevel.Warning, duration=5)
+                return
+            self.populate_multiplication_pattern_async(self.imported_excel_file)
+            self.import_excel_file_flag = True
+
+
+    def open_api_settings_dialog(self):
+
+        import os
+        from qgis.PyQt.QtCore import Qt
+        from qgis.PyQt.QtWidgets import (
+            QDialog, QVBoxLayout, QHBoxLayout, QLabel,
+            QLineEdit, QPushButton, QMessageBox
+        )
+
+        env_path = os.path.join(os.path.dirname(self.plugin_dir), ".env")
+
+        env_vars = {}
+        if os.path.exists(env_path):
+            env_vars = self.read_env_file(env_path)
+
+        current_url = env_vars.get("DBP_API_URL", "")
+        current_token = env_vars.get("DBP_API_TOKEN", "")
+        current_org = env_vars.get("DBP_API_ORG", "").strip() or "KiosCoE"
+
+        dialog = QDialog(self.dockwidget)
+        dialog.setWindowTitle("API Settings")
+        dialog.resize(500, 220)
+        dialog.setModal(True)
+        dialog.setWindowModality(Qt.WindowModality.ApplicationModal)
+
+        layout = QVBoxLayout(dialog)
+
+        url_label = QLabel("API URL:")
+        url_input = QLineEdit()
+        url_input.setPlaceholderText("Enter API URL")
+        url_input.setText(current_url)
+
+        token_label = QLabel("API Token:")
+        token_input = QLineEdit()
+        token_input.setEchoMode(QLineEdit.EchoMode.Password)
+        token_input.setPlaceholderText("Enter API token")
+        token_input.setText(current_token)
+
+        org_label = QLabel("Organization:")
+        org_input = QLineEdit()
+        org_input.setPlaceholderText("Enter organization")
+        org_input.setText(current_org)
+
+        button_layout = QHBoxLayout()
+        save_button = QPushButton("Save")
+        cancel_button = QPushButton("Cancel")
+
+        button_layout.addWidget(save_button)
+        button_layout.addWidget(cancel_button)
+
+        layout.addWidget(url_label)
+        layout.addWidget(url_input)
+        layout.addWidget(token_label)
+        layout.addWidget(token_input)
+        layout.addWidget(org_label)
+        layout.addWidget(org_input)
+        layout.addLayout(button_layout)
+
+        def save_settings():
+            url = url_input.text().strip()
+            token = token_input.text().strip()
+            org = org_input.text().strip() or "KiosCoE"
+
+            if not url or not token:
+                QMessageBox.warning(
+                    dialog,
+                    "Missing Data",
+                    "URL and token are required."
+                )
+                return
+
+            try:
+                with open(env_path, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(f'DBP_API_URL="{url}"\n')
+                    f.write(f'DBP_API_TOKEN="{token}"\n')
+                    f.write(f'DBP_API_ORG="{org}"\n')
+
+                QMessageBox.information(
+                    dialog,
+                    "Saved",
+                    f"API settings saved successfully to:\n{env_path}"
+                )
+                dialog.accept()
+
+            except Exception as e:
+                QMessageBox.critical(
+                    dialog,
+                    "Save Error",
+                    f"Failed to save API settings:\n{str(e)}"
+                )
+
+        save_button.clicked.connect(save_settings)
+        cancel_button.clicked.connect(dialog.reject)
+
+        self.api_settings_dialog = dialog
+        dialog.open()
+
+    def save_excel_as(self, path=None):
+        import os
+        import shutil
+
+        from qgis.PyQt.QtWidgets import QFileDialog, QMessageBox
+
+        tmp_excel_path = os.path.join(
+            self.plugin_dir,
+            "data",
+            "tmp_data",
+            "min_max_mean.xlsx"
+        )
+
+        # path == 1 means use imported_excel_1
+        if path == 1:
+            excel_path = self.imported_excel_1
+        else:
+            # None, False, or no argument means use temporary Excel file
+            excel_path = tmp_excel_path
+
+        if not excel_path:
+            QMessageBox.warning(
+                self.dockwidget,
+                "Save Excel",
+                "The source Excel path is empty."
+            )
+            return
+
+        if not isinstance(excel_path, (str, bytes, os.PathLike)):
+            QMessageBox.warning(
+                self.dockwidget,
+                "Save Excel",
+                f"Invalid Excel path type: {type(excel_path).__name__}"
+            )
+            return
+
+        excel_path = os.fspath(excel_path)
+
+        if not os.path.isfile(excel_path):
+            QMessageBox.warning(
+                self.dockwidget,
+                "Save Excel",
+                f"No Excel file found:\n{excel_path}"
+            )
+            return
+
+        default_name = os.path.basename(excel_path)
+
+        save_path, _ = QFileDialog.getSaveFileName(
+            self.dockwidget,
+            "Save Excel File As",
+            default_name,
+            "Excel Files (*.xlsx);;All Files (*)"
+        )
+
+        if not save_path:
+            return
+
+        if not save_path.lower().endswith(".xlsx"):
+            save_path += ".xlsx"
+
+        try:
+            shutil.copy2(excel_path, save_path)
+
+            QMessageBox.information(
+                self.dockwidget,
+                "Save Excel",
+                f"Excel file saved successfully to:\n{save_path}"
+            )
+
+        except OSError as e:
+            QMessageBox.critical(
+                self.dockwidget,
+                "Save Excel Error",
+                f"Failed to save Excel file:\n{e}"
+            )
+
+    def view_time_series(self, api_flag=False):
+
+        import os
+        import pandas as pd
+
+        from qgis.PyQt.QtWidgets import (
+            QDialog, QVBoxLayout, QHBoxLayout, QLabel, QComboBox,
+            QPushButton, QMessageBox, QSizePolicy
+        )
+        from qgis.PyQt.QtCore import Qt
+        from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
+        from matplotlib.backends.backend_qtagg import NavigationToolbar2QT as NavigationToolbar
+        from matplotlib.figure import Figure
+        from qgis.utils import iface
+
+        excel_path = self.imported_excel_file
+        if api_flag:
+            excel_path = getattr(self, "importedexcelfile", None)
+
+        if not excel_path or not os.path.exists(excel_path):
+            QMessageBox.warning(
+                self.dockwidget,
+                "Time Series Viewer",
+                "No Excel file found. Please fetch data first."
+            )
+            return
+
+        if hasattr(self, "time_series_dialog") and self.time_series_dialog is not None:
+            if self.time_series_dialog.isVisible():
+                self.time_series_dialog.raise_()
+                self.time_series_dialog.activateWindow()
+                return
+
+        try:
+            df = pd.read_excel(excel_path, sheet_name="Sheet1")
+
+            required_cols = ["time", "value", "parameter", "sensorlocation"]
+            missing_cols = [col for col in required_cols if col not in df.columns]
+            if missing_cols:
+                QMessageBox.critical(
+                    self.dockwidget,
+                    "Time Series Viewer",
+                    f"Missing required columns: {', '.join(missing_cols)}"
+                )
+                return
+
+            df["time"] = pd.to_datetime(df["time"], errors="coerce")
+            df["value"] = pd.to_numeric(df["value"], errors="coerce")
+            df["parameter"] = df["parameter"].astype(str).str.strip()
+            df["sensorlocation"] = df["sensorlocation"].astype(str).str.strip()
+
+            if "units" in df.columns:
+                df["units"] = df["units"].astype(str).str.strip()
+
+            df = df.dropna(subset=["time", "value", "parameter", "sensorlocation"]).copy()
+            df = df.sort_values("time").reset_index(drop=True)
+
+            if df.empty:
+                QMessageBox.warning(
+                    self.dockwidget,
+                    "Time Series Viewer",
+                    "The dataset is empty after cleaning."
+                )
+                return
+
+            df["parameter_norm"] = df["parameter"].str.strip().str.lower()
+            df["sensorlocation_norm"] = df["sensorlocation"].str.strip().str.lower()
+
+            dialog = QDialog(iface.mainWindow())
+            _apply_theme(dialog)
+            dialog.setWindowTitle("Time Series Viewer")
+            dialog.resize(1000, 650)
+            dialog.setWindowFlags(
+                Qt.WindowType.Window |
+                Qt.WindowType.WindowMinimizeButtonHint |
+                Qt.WindowType.WindowMaximizeButtonHint |
+                Qt.WindowType.WindowCloseButtonHint
+            )
+            dialog.setModal(False)
+            dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)
+
+            main_layout = QVBoxLayout(dialog)
+            controls_layout = QHBoxLayout()
+
+            parameter_label = QLabel("Parameter:")
+            parameter_combo = QComboBox()
+
+            sensor_label = QLabel("Sensor location:")
+            sensor_combo = QComboBox()
+
+
+            # everything packed to the left: each list right next to its label, free space on the right
+            for combo in (parameter_combo, sensor_combo):
+                combo.setMinimumWidth(220)
+                combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+            controls_layout.addWidget(parameter_label)
+            controls_layout.addSpacing(4)
+            controls_layout.addWidget(parameter_combo)
+            controls_layout.addSpacing(16)
+            controls_layout.addWidget(sensor_label)
+            controls_layout.addSpacing(4)
+            controls_layout.addWidget(sensor_combo)
+            controls_layout.addStretch(1)
+
+            figure = Figure(figsize=(10, 5))
+            canvas = FigureCanvas(figure)
+            canvas.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+            toolbar = _visible_nav_toolbar(NavigationToolbar(canvas, dialog))
+
+            main_layout.addLayout(controls_layout)
+            main_layout.addWidget(toolbar)
+            main_layout.addWidget(canvas)
+
+            parameters = sorted(df["parameter"].dropna().unique().tolist())
+            parameter_combo.addItems(parameters)
+
+            canvas._legend_pick_cid = None
+
+            def update_sensors():
+                selected_parameter = parameter_combo.currentText().strip()
+                selected_parameter_norm = selected_parameter.lower()
+
+                filtered_df = df[df["parameter_norm"] == selected_parameter_norm]
+                sensors = sorted(filtered_df["sensorlocation"].dropna().unique().tolist())
+
+                previous_sensor = sensor_combo.currentText()
+                sensor_combo.blockSignals(True)
+                sensor_combo.clear()
+                sensor_combo.addItems(sensors)
+                # stay on the same sensor location when it has data for the new parameter
+                if previous_sensor in sensors:
+                    sensor_combo.setCurrentText(previous_sensor)
+                sensor_combo.blockSignals(False)
+
+            def on_parameter_changed(*_args):
+                update_sensors()
+                plot_data()
+
+            def plot_data():
+                selected_parameter = parameter_combo.currentText().strip()
+                selected_sensor = sensor_combo.currentText().strip()
+
+                selected_parameter_norm = selected_parameter.lower()
+                selected_sensor_norm = selected_sensor.lower()
+
+                filtered_df = df[
+                    (df["parameter_norm"] == selected_parameter_norm) &
+                    (df["sensorlocation_norm"] == selected_sensor_norm)
+                ].sort_values("time")
+
+                flow_df = df[
+                    (df["parameter_norm"] == "flow") &
+                    (df["sensorlocation_norm"] == selected_sensor_norm)
+                ].sort_values("time")
+
+                figure.clear()
+                ax = figure.add_subplot(111)
+                lines = []
+
+                if filtered_df.empty:
+                    ax.set_title("No data available")
+                    ax.set_xlabel("Time")
+                    ax.set_ylabel("Value")
+                    ax.grid(True, linestyle="--", alpha=0.5)
+                    canvas.draw_idle()
+                    return
+
+                units = ""
+                if "units" in filtered_df.columns:
+                    # Most common unit of the series (a single mislabelled row must not change the label)
+                    units_series = filtered_df["units"].dropna().map(_clean_unit_text)
+                    units_series = units_series[(units_series != "") & (units_series.str.lower() != "nan")]
+                    if not units_series.empty:
+                        units = units_series.mode().iloc[0]
+
+                line_main, = ax.plot(
+                    filtered_df["time"],
+                    filtered_df["value"],
+                    color="tab:blue",
+                    linewidth=1.6,
+                    marker="o",
+                    markersize=3,
+                    label=selected_parameter
+                )
+                lines.append(line_main)
+
+                ax.set_title(f"{selected_parameter} - {selected_sensor}")
+                ax.set_xlabel("Time")
+                ax.set_ylabel(
+                    f"{selected_parameter} ({units})" if units else selected_parameter,
+                    color="tab:blue"
+                )
+                ax.tick_params(axis="y", labelcolor="tab:blue")
+                ax.grid(True, linestyle="--", alpha=0.5)
+
+                if selected_parameter_norm != "flow" and not flow_df.empty:
+                    flow_units = ""
+                    if "units" in flow_df.columns:
+                        flow_units_series = flow_df["units"].dropna().map(_clean_unit_text)
+                        flow_units_series = flow_units_series[(flow_units_series != "") &
+                                                              (flow_units_series.str.lower() != "nan")]
+                        if not flow_units_series.empty:
+                            flow_units = flow_units_series.mode().iloc[0]
+
+                    ax2 = ax.twinx()
+
+                    line_flow, = ax2.plot(
+                        flow_df["time"],
+                        flow_df["value"],
+                        color="red",
+                        linewidth=1.6,
+                        linestyle="--",
+                        marker=None,
+                        label="Flow"
+                    )
+                    lines.append(line_flow)
+
+                    ax2.set_ylabel(
+                        f"Flow ({flow_units})" if flow_units else "Flow",
+                        color="red"
+                    )
+                    ax2.tick_params(axis="y", labelcolor="red")
+
+                labels = [line.get_label() for line in lines]
+                legend = figure.legend(lines, labels, loc="upper right", framealpha=0.9)
+
+                lined = {}
+                for legend_line, orig_line in zip(legend.get_lines(), lines):
+                    legend_line.set_picker(5)
+                    lined[legend_line] = orig_line
+
+                if canvas._legend_pick_cid is not None:
+                    canvas.mpl_disconnect(canvas._legend_pick_cid)
+
+                def on_pick(event):
+                    legend_line = event.artist
+                    if legend_line not in lined:
+                        return
+
+                    orig_line = lined[legend_line]
+                    visible = not orig_line.get_visible()
+                    orig_line.set_visible(visible)
+                    legend_line.set_alpha(1.0 if visible else 0.2)
+                    canvas.draw_idle()
+
+                canvas._legend_pick_cid = canvas.mpl_connect("pick_event", on_pick)
+
+                figure.autofmt_xdate()
+                figure.tight_layout()
+                canvas.draw_idle()
+
+            parameter_combo.currentIndexChanged.connect(on_parameter_changed)
+            sensor_combo.currentIndexChanged.connect(plot_data)
+            # no Plot button: both lists redraw the plot when they change
+
+            def on_dialog_finished(_result):
+                self.time_series_dialog = None
+
+            dialog.finished.connect(on_dialog_finished)
+
+            update_sensors()
+            plot_data()
+
+            self.time_series_dialog = dialog
+            dialog.show()
+            dialog.raise_()
+            dialog.activateWindow()
+
+        except Exception as e:
+            QMessageBox.critical(
+                self.dockwidget,
+                "Time Series Viewer Error",
+                f"Failed to open time series viewer:\n{str(e)}"
+            )
+    def read_env_file(self,env_path):
+        env_vars = {}
+
+        with open(env_path, "r", encoding="utf-8") as f:
+            for raw_line in f:
+                line = raw_line.rstrip("\r\n")
+
+                if not line or line.lstrip().startswith("#"):
+                    continue
+
+                if "=" not in line:
+                    continue
+
+                key, value = line.split("=", 1)
+                key = key.strip()
+
+                if len(value) >= 2 and (
+                    (value.startswith('"') and value.endswith('"')) or
+                    (value.startswith("'") and value.endswith("'"))
+                ):
+                    value = value[1:-1]
+
+                env_vars[key] = value
+
+        return env_vars
+    def start_fetch_data_task(self):
+
+        start_date = self.dockwidget.start_date.date().toString("yyyy-MM-dd")
+        end_date = self.dockwidget.end_date.date().toString("yyyy-MM-dd")
+
+        env_path = os.path.join(os.path.dirname(self.plugin_dir), ".env")
+        if not os.path.isfile(env_path):
+            self.iface.messageBar().pushMessage(
+                "dbpRisk 2.0", "No API settings found: open API Settings and enter the URL and token first.",
+                level=Qgis.MessageLevel.Warning, duration=6)
+            return
+        env_vars = self.read_env_file(env_path)
+
+        self.iface.messageBar().clearWidgets()
+
+        task = FetchDbDataTask(
+            description="Fetch DB data",
+            plugin_dir=self.plugin_dir,
+            start_date=start_date,
+            end_date=end_date,
+            env_vars=env_vars
+        )
+
+        task.task_finished.connect(self.handle_fetch_data_finished)
+
+        self.dockwidget.load_sensor_data.setEnabled(False)
+        QgsApplication.taskManager().addTask(task)
+
+    def handle_fetch_data_finished(self, result, exception):
+
+        self.dockwidget.load_sensor_data.setEnabled(True)
+
+        if exception is not None:
+            self.iface.messageBar().pushMessage(
+                "dbpRisk 2.0",
+                f"DB fetch failed: {exception}",
+                level=Qgis.MessageLevel.Critical,
+                duration=8
+            )
+            return
+
+        if not result:
+            self.iface.messageBar().pushMessage(
+                "dbpRisk 2.0",
+                "DB fetch was cancelled or returned no result.",
+                level=Qgis.MessageLevel.Warning,
+                duration=5
+            )
+            return
+
+        output_xlsx = result["output_xlsx"]
+
+        self.db_fetch = output_xlsx
+        self.importedexcelfile = output_xlsx
+        self.dockwidget.excel_path.setText(output_xlsx)
+        self.import_excel_file_flag = False
+        self.importexcelfileflag = False
+
+        self.populate_multiplication_pattern_async(output_xlsx)
+
+        self.iface.messageBar().pushMessage(
+            "dbpRisk 2.0",
+            f'DB data + 2 validations complete: {result["rows_main"]} rows '
+            f'(removed {result["dup_removed_count"]} duplicates + {result["main_outliers"]} outliers).',
+            level=Qgis.MessageLevel.Success,
+            duration=6
+        )   
+    def fetch_data_from_db(self):
+
+        self.start_fetch_data_task()
+        
+            
+    def updatedatasourceui(self):
+        # another data source: its data must be loaded before the scenario can run
+        self._set_sensor_data_ready(False)
+
+        if self.dockwidget.radio_api.isChecked():
+
+            self.dockwidget.excel_path.setEnabled(False)
+            self.dockwidget.loadexcel.setEnabled(False)
+            self.dockwidget.start_date.setEnabled(True)
+            self.dockwidget.end_date.setEnabled(True)
+            self.dockwidget.api_settings.setEnabled(True)
+            self.dockwidget.viewtimeseries.setEnabled(True)
+            self.dockwidget.viewtimeseries_1.setEnabled(False)
+
+        if self.dockwidget.radio_excel.isChecked():
+
+            self.dockwidget.excel_path.setEnabled(True)
+            self.dockwidget.loadexcel.setEnabled(True)
+            self.dockwidget.start_date.setEnabled(False)
+            self.dockwidget.end_date.setEnabled(False)
+            self.dockwidget.api_settings.setEnabled(False)
+            self.dockwidget.viewtimeseries.setEnabled(False)
+            self.dockwidget.viewtimeseries_1.setEnabled(True)
+            
+            
+
+
+
 
     def show_excel_info(self):
 
@@ -2935,6 +5549,7 @@ class dbpSimulator:
         df = pd.read_excel(xlsx_path, dtype=str)
 
         dialog = QDialog()
+        _apply_theme(dialog)
         dialog.setWindowTitle("Sensor Data Preview")
         dialog.resize(650, 310)
         dialog.setMaximumSize(700, 400)
@@ -2951,31 +5566,31 @@ class dbpSimulator:
             values = [getattr(row, h) for h in headers]
             for c, val in enumerate(values):
                 item = QTableWidgetItem("" if val is None else str(val))
-                item.setFlags(item.flags() & ~Qt.ItemIsEditable)  # read-only cell
+                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)  # read-only cell
                 table.setItem(r, c, item)
 
         # Table appearance/behavior
         table.setAlternatingRowColors(True)
-        table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         table.setSortingEnabled(True)
         table.horizontalHeader().setStretchLastSection(True)
-        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         layout.addWidget(table, 1)
-        button_box = QDialogButtonBox(QDialogButtonBox.Ok)
+        button_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok)
         button_box.accepted.connect(dialog.accept)
-        layout.addWidget(button_box, 0, alignment=Qt.AlignRight)
+        layout.addWidget(button_box, 0, alignment=Qt.AlignmentFlag.AlignRight)
 
         dialog.setLayout(layout)
-        dialog.exec_()
+        dialog.exec()
 
     def plot_data(self, measured_data, simulated_data, sensor_index, species_index, species_names,
                   sensor_description, subtitle=None, show_measured=True):
         # Move these before first use of Figure/FigureCanvas
         from matplotlib.figure import Figure
-        from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
+        from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 
-        from matplotlib import cm
+        import matplotlib
         import matplotlib.colors as mcolors
         from itertools import cycle
         import matplotlib.dates as mdates
@@ -2983,7 +5598,8 @@ class dbpSimulator:
         from datetime import datetime, timedelta
 
         base_pool = list(plt.rcParams['axes.prop_cycle'].by_key()['color'])
-        tab20_pool = [mcolors.to_hex(cm.get_cmap('tab20')(i)) for i in range(cm.get_cmap('tab20').N)]
+        tab20 = matplotlib.colormaps['tab20']
+        tab20_pool = [mcolors.to_hex(tab20(i)) for i in range(tab20.N)]
         colour_pool = [c for c in base_pool if c != "blue"] + [c for c in tab20_pool if c != "blue"]
         colour_cycle = cycle(colour_pool)
 
@@ -3043,18 +5659,16 @@ class dbpSimulator:
             interval = 12
         elif duration_hours <= 24 * 7:
             interval = 14
+        else:
+            interval = 2 * int(numpy.ceil(duration_hours / 24))
 
-        ymax_left = 0
-        ymax_right = 0
+        measured_data = measured_data or {}
 
         for k, (i, sensor_name) in enumerate(zip(sensor_index, sensor_description), start=1):
             ax_left = figure.add_subplot(nplots, 1, k)
-            left_counter = 0
-            right_counter = 0
 
-            ax_right = None
-            #  Measured chlorine
-            measured_array = measured_data.get(sensor_name)
+            measured_location = self._measured_location(sensor_name)
+            measured_array = measured_data.get(measured_location)
             times = self.global_times
             ax_left.xaxis.set_major_formatter(mdates.DateFormatter('%H:%M'))
 
@@ -3065,19 +5679,18 @@ class dbpSimulator:
                 label.set_horizontalalignment('right')
                 label.set_fontsize(8)
 
-            if any("CL2" == name for name in species_names):
-                show_measured = True
-            else:
-                show_measured = False
+            # Group the curves of this subplot by unit: one labelled y-axis per unit
+            # (mg/L left, µg/L right, then °C, h, ... on extra right-hand axes)
+            groups = {}
+
+            def add_series(unit_key, species, label, values, colour, measured=False):
+                g = groups.setdefault(unit_key, {"species": [], "series": [], "measured": False})
+                g["species"].append(species)
+                g["series"].append((label, values, colour))
+                g["measured"] = g["measured"] or measured
 
             if measured_array is not None and show_measured:
-                ax_left.plot(times[:duration], measured_array[:duration], label="CL2 measured", color="blue")
-                ax_left.set_ylabel("(mg/L)", color="blue")
-                ax_left.tick_params(axis="y", labelcolor="blue")
-                ax_left.set_ylim(bottom=0, top=max(0.01, measured_array[:duration].max() * 1.2))  # Add headroom
-                ax_left.xaxis.set_major_locator(mdates.HourLocator(interval=interval))
-                ax_left.xaxis.set_major_formatter(mdates.DateFormatter('%H:%M'))
-                ymax_left = max(ymax_left, measured_array[:duration].max())
+                add_series("MG", "FCL", "FCL measured", measured_array, "blue", measured=True)
 
             #  Simulated species
             for idx, sp_ind in enumerate(species_index):
@@ -3086,29 +5699,49 @@ class dbpSimulator:
 
                 quality_data = simulated_data[0].Quality[i][:, sp_ind - 1]
                 species_name = species_names[idx]
-                unit_idx = self.soeciesnamesmsx.index(species_name)
-                unit = self.MSXunits[unit_idx].lower()
+                unit_key = self._species_unit(species_name)
+                add_series(unit_key, species_name, species_name, quality_data, colour_for_species(species_name))
 
-                colour = colour_for_species(species_name)
-                if "mg" in unit:
-                    ax_left.plot(times[:duration], quality_data[:duration], label=species_name, color=colour)
-                    ax_left.set_ylabel("(mg/L)", color="blue")
-                    ax_left.tick_params(axis="y", labelcolor="blue")
-                    ymax_left = max(ymax_left, quality_data[:duration].max())
-                    ax_left.xaxis.set_major_locator(mdates.HourLocator(interval=interval))
-                    ax_left.xaxis.set_major_formatter(mdates.DateFormatter('%H:%M'))
-                    left_counter += 1
-                elif any(u in unit for u in ("ug", "µg", "μg")):
-                    if ax_right is None:
-                        ax_right = ax_left.twinx()
-                    ax_right.plot(times[:duration], quality_data[:duration], label=species_name, color=colour)
-                    ax_right.set_ylabel("(ug/L)", color="red")
-                    ax_right.tick_params(axis="y", labelcolor="red")
-                    ymax_right = max(ymax_right, quality_data[:duration].max())
-                    ax_right.set_ylim(bottom=0, top=max(0.01, quality_data[:duration].max() * 1.2))  # Add headroom
-                    right_counter += 1
+            ordered_units = sorted(groups, key=lambda u: _MSX_UNIT_ORDER.get(u, 9))
+            axes = []
+            for n, unit_key in enumerate(ordered_units):
+                g = groups[unit_key]
+                if n == 0:
+                    ax = ax_left
                 else:
-                    ax_left.plot(times[:duration], quality_data[:duration], label=species_name, color=colour)
+                    ax = ax_left.twinx()
+                    if n >= 2:
+                        ax.spines["right"].set_position(("axes", 1 + 0.1 * (n - 1)))
+                if len(g["series"]) == 1:
+                    # the curve's colour, darkened when it is too pale to read as text
+                    r, gg, b = mcolors.to_rgb(g["series"][0][2])
+                    if 0.2126 * r + 0.7152 * gg + 0.0722 * b > 0.55:
+                        r, gg, b = r * 0.6, gg * 0.6, b * 0.6
+                    axis_colour = (r, gg, b)
+                elif n == 0:
+                    axis_colour = "blue"
+                elif n == 1:
+                    axis_colour = "red"
+                else:
+                    axis_colour = "#333333"
+
+                ymax = 0
+                for label, values, colour in g["series"]:
+                    npts = min(duration, len(times), len(values))
+                    ax.plot(times[:npts], values[:npts], label=label, color=colour)
+                    if npts:
+                        ymax = max(ymax, float(numpy.nanmax(values[:npts])))
+                ax.set_ylim(bottom=0, top=max(0.01, ymax * 1.2))  # Add headroom
+                ax.set_ylabel(msx_axis_label(unit_key, g["species"]), color=axis_colour, fontsize=8)
+                ax.tick_params(axis="y", labelcolor=axis_colour, labelsize=8)
+                axes.append(ax)
+
+            if axes:
+                ax_left.xaxis.set_major_locator(mdates.HourLocator(interval=interval))
+                ax_left.xaxis.set_major_formatter(mdates.DateFormatter('%H:%M'))
+            else:
+                ax_left.set_yticks([])
+                ax_left.set_ylabel("")
 
             start_date = self.global_times[0].astype('M8[D]').astype(str)  # 'YYYY-MM-DD'
 
@@ -3116,41 +5749,28 @@ class dbpSimulator:
             end_dt = start_dt + timedelta(days=self.t_d)
             start_str = start_dt.strftime("%d/%m/%Y")
             end_str = end_dt.strftime("%d/%m/%Y")
-            ax_left.set_xlim(times[0], times[duration - 1])
-            if left_counter > 0:
-                ax_left.set_ylim(bottom=0, top=max(0.01, ymax_left * 1.2))
-            if right_counter > 0:
-                ax_right.set_ylim(bottom=0, top=max(0.01, ymax_right * 1.2))
+            ax_left.set_xlim(times[0], times[min(duration, len(times)) - 1])
 
-            title = f"{sensor_name} ({start_str}-{end_str})"
+            place = sensor_name if measured_location == str(sensor_name) else f"{sensor_name} · {measured_location}"
+            title = f"{place} ({start_str}-{end_str})"
             ax_left.set_title(title, fontsize=9, fontweight="bold")
             ax_left.grid(True)
             # if k == len(sensor_index):
             # ax_left.set_xlabel("Time of Day", fontsize = 8)
-            if left_counter == 0 and ax_left is not None:
-                ax_left.set_yticks([])
-                ax_left.set_ylabel("")
-            if right_counter == 0 and ax_right is not None:
-                ax_right.set_yticks([])
-                ax_right.set_ylabel("")
+
+            # Legends: left-axis curves upper left, all right-axis curves together upper right
             handles_l, labels_l = ax_left.get_legend_handles_labels()
             if labels_l:
                 ax_left.legend(handles_l, labels_l, loc="upper left",
                                fontsize="x-small", frameon=True, framealpha=0.5, facecolor='white')
-            else:
-                leg_l = ax_left.get_legend()
-                if leg_l:
-                    leg_l.remove()
-            if ax_right is not None:
-                ax_right.tick_params(axis="y")
-                handles_r, labels_r = ax_right.get_legend_handles_labels()
-                if labels_r:
-                    ax_right.legend(handles_r, labels_r, loc="upper right",
-                                    fontsize="x-small", frameon=True, framealpha=0.5, facecolor='white')
-                else:
-                    leg_r = ax_right.get_legend()
-                    if leg_r:
-                        leg_r.remove()
+            handles_r, labels_r = [], []
+            for ax in axes[1:]:
+                h, lab = ax.get_legend_handles_labels()
+                handles_r += h
+                labels_r += lab
+            if labels_r:
+                axes[-1].legend(handles_r, labels_r, loc="upper right",
+                                fontsize="x-small", frameon=True, framealpha=0.5, facecolor='white')
 
         if subtitle:
             figure.suptitle(subtitle, fontsize=12)
@@ -3162,7 +5782,7 @@ class dbpSimulator:
     def plot_data_with_uncertainty(self, measured_data,
                                    sensor_index, species_index, species_names,
                                    sensor_description, subtitle=None, show_measured=False):
-        from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
+        from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
         from matplotlib.figure import Figure
         import matplotlib.dates as mdates
         from matplotlib.ticker import MaxNLocator
@@ -3213,47 +5833,42 @@ class dbpSimulator:
             interval = 12
         elif duration_hours <= 24 * 7:
             interval = 14
-
-        if any("CL2" in name for name in species_names):
-            show_measured = True
         else:
-            show_measured = False
+            interval = 2 * int(numpy.ceil(duration_hours / 24))
+
+        measured_data = measured_data or {}
 
         for k, (i, sensor_name) in enumerate(zip(sensor_index, sensor_description), start=1):
             ax_left = figure.add_subplot(nplots, 1, k)
-            ax_right = None
 
             times = self.global_times
-            measured_array = measured_data.get(sensor_name)
-            ax_left.xaxis.set_major_formatter(mdates.DateFormatter('%d %H:%M'))
-            ax_left.xaxis.set_major_locator(MaxNLocator(nbins=13))
+            measured_location = self._measured_location(sensor_name)
+            measured_array = measured_data.get(measured_location)
+            measured_shown = measured_array is not None and show_measured
             for label in ax_left.get_xticklabels():
                 label.set_rotation(30)
                 label.set_horizontalalignment('right')
                 label.set_fontsize(8)
 
-            if measured_array is not None and show_measured:
-                ax_left.plot(times[:duration], measured_array[:duration], label="CL2 measured", color="blue")
-                ax_left.set_ylabel("(mg/L)", color="blue")
-                ax_left.tick_params(axis="y", labelcolor="blue")
-                ax_left.xaxis.set_major_locator(mdates.HourLocator(interval=interval))
-                ax_left.xaxis.set_major_formatter(mdates.DateFormatter('%d %H:%M'))
-                ymax_left = max(ymax_left, measured_array[:duration].max())
-
             # Only the first species will be plotted
             sp_ind = species_index[0]
             species_name = species_names[0]
-
-            unit_idx = self.soeciesnamesmsx.index(species_name)
-            unit = self.MSXunits[unit_idx].lower()
+            unit_key = self._species_unit(species_name)  # with the scenario's surrogate unit (abs/m, mg/L)
 
             mean_vals = self.MSX_comps[0].Quality[i][:, sp_ind - 1]
+            npts = min(duration, len(times), len(mean_vals))
 
-            # Determine axis (left/right)
-            is_micro = any(u in unit for u in ("ug", "µg", "μg"))
-            plot_ax = ax_left if not is_micro else ax_left.twinx()
-            if is_micro:
-                ax_right = plot_ax
+            # The species shares the left axis with the measured FCL only when both are in mg/L
+            on_left = not measured_shown or unit_key == "MG"
+            plot_ax = ax_left if on_left else ax_left.twinx()
+            ymax_left = 0
+            ymax_axis = float(numpy.nanmax(mean_vals[:npts])) if npts else 0
+
+            if measured_shown:
+                m_pts = min(npts, len(measured_array))
+                ax_left.plot(times[:m_pts], measured_array[:m_pts], label="FCL measured", color="blue")
+                if m_pts:
+                    ymax_left = max(ymax_left, float(numpy.nanmax(measured_array[:m_pts])))
 
             # Aggregate uncertainty range across all MSX_comps[1:]
             if len(self.MSX_comps) > 1:
@@ -3263,21 +5878,28 @@ class dbpSimulator:
                 uncertainty_stack = numpy.stack(uncertainty_arrays)  # shape: (n_comps, n_times)
                 min_vals = numpy.min(uncertainty_stack, axis=0)
                 max_vals = numpy.max(uncertainty_stack, axis=0)
-                ymax_left = max(ymax_left, max_vals[:duration].max())
-                ymax_left = max(ymax_left, min_vals[:duration].max())
-                ymax_left = max(ymax_left, mean_vals[:duration].max())
+                if npts:
+                    ymax_axis = max(ymax_axis, float(numpy.nanmax(max_vals[:npts])))
 
-                plot_ax.fill_between(times[:duration], min_vals[:duration], max_vals[:duration],
+                plot_ax.fill_between(times[:npts], min_vals[:npts], max_vals[:npts],
                                      color="orange", alpha=0.3, label=f"{species_name} range")
 
             # Plot mean
-            plot_ax.plot(times[:duration], mean_vals[:duration], color="red", linewidth=0.8,
+            plot_ax.plot(times[:npts], mean_vals[:npts], color="red", linewidth=0.8,
                          label=f"{species_name} with no uncertainty")
 
-            # Axis labeling
-            ylabel = "(mg/L)" if not is_micro else "(ug/L)"
-            plot_ax.set_ylabel(ylabel, color="blue" if not is_micro else "red")
-            plot_ax.tick_params(axis="y", labelcolor="blue" if not is_micro else "red")
+            species_label = msx_axis_label(unit_key, [species_name])
+            if on_left:
+                ymax_left = max(ymax_left, ymax_axis)
+                label = msx_axis_label("MG", ["FCL", species_name]) if measured_shown else species_label
+                ax_left.set_ylabel(label, color="blue", fontsize=8)
+                ax_left.tick_params(axis="y", labelcolor="blue", labelsize=8)
+            else:
+                ax_left.set_ylabel(msx_axis_label("MG", ["FCL"]), color="blue", fontsize=8)
+                ax_left.tick_params(axis="y", labelcolor="blue", labelsize=8)
+                plot_ax.set_ylabel(species_label, color="red", fontsize=8)
+                plot_ax.tick_params(axis="y", labelcolor="red", labelsize=8)
+                plot_ax.set_ylim(bottom=0, top=max(0.01, ymax_axis * 1.2))
 
             # X-axis and title formatting
             start_date = self.global_times[0].astype('M8[D]').astype(str)
@@ -3286,23 +5908,22 @@ class dbpSimulator:
             start_str = start_dt.strftime("%d/%m/%Y")
             end_str = end_dt.strftime("%d/%m/%Y")
             ax_left.set_ylim(bottom=0, top=max(0.01, ymax_left * 1.2))
-            ax_left.set_xlim(times[0], times[duration - 1])
-            ax_left.set_title(f"{sensor_name} ({start_str}-{end_str})", fontsize=9, fontweight="bold")
+            if npts:
+                ax_left.set_xlim(times[0], times[npts - 1])
+            place = sensor_name if measured_location == str(sensor_name) else f"{sensor_name} · {measured_location}"
+            ax_left.set_title(f"{place} ({start_str}-{end_str})", fontsize=9, fontweight="bold")
             ax_left.grid(True)
             ax_left.xaxis.set_major_locator(mdates.HourLocator(interval=interval))
             ax_left.xaxis.set_major_formatter(mdates.DateFormatter('%H:%M'))
-            # Legends
-            if is_micro:
-                ax_left.set_yticks([])
-                ax_left.set_ylabel("")
-                plot_ax.legend(loc="upper left",
+
+            handles, labels = ax_left.get_legend_handles_labels()
+            if plot_ax is not ax_left:
+                h2, l2 = plot_ax.get_legend_handles_labels()
+                handles += h2
+                labels += l2
+            if labels:
+                plot_ax.legend(handles, labels, loc="upper right",
                                fontsize="x-small", frameon=True, framealpha=0.5, facecolor='white')
-            else:
-                if ax_right is not None:
-                    ax_right.set_yticks([])
-                    ax_right.set_ylabel("")
-                    plot_ax.legend(loc="upper right",
-                                   fontsize="x-small", frameon=True, framealpha=0.5, facecolor='white')
 
         if subtitle:
             figure.suptitle(subtitle, fontsize=12)
@@ -3311,32 +5932,52 @@ class dbpSimulator:
         canvas.draw()
         return canvas
 
+    def _simulation_error_text(self, exception):
+        """The real reason a simulation failed (the algorithm writes it to the feedback log)."""
+        log = ""
+        feedback = getattr(self, "_sim_feedback", None)
+        try:
+            log = feedback.textLog() if feedback is not None else ""
+        except Exception:
+            log = ""
+        reasons = [line.split("DBP_ERROR:", 1)[1].strip() for line in log.splitlines() if "DBP_ERROR:" in line]
+        if reasons:
+            return reasons[-1]
+        if exception:
+            return str(exception)
+        tail = [line for line in log.splitlines() if line.strip()][-8:]
+        return "\n".join(tail) or "The simulation stopped without returning results."
+
     def handleTaskFinished(self, result, exception):
+        # Remove the progress bar whatever happened, so a failed run does not look stuck
+        self.iface.messageBar().clearWidgets()
+
+        if exception is None and (not isinstance(result, dict) or result.get("results") is None):
+            exception = RuntimeError("The simulation returned no results.")
 
         if exception:
-            message = f"dbp algo failed to run. See Expetion  : {exception}"
-            self.iface.messageBar().pushMessage('Error', message, level=2, duration=4)
+            message = self._simulation_error_text(exception)
             print(exception)
+            if "cancelled" in message.lower():
+                self.iface.messageBar().pushMessage("dbpRisk 2.0", "Simulation cancelled.",
+                                                    level=Qgis.MessageLevel.Warning, duration=5)
+            else:
+                self.show_message("Simulation failed",
+                                  f"The simulation did not finish:\n\n{message}\n\n"
+                                  "(Full details: View > Panels > Log Messages > Processing.)",
+                                  button="OK", icon="Warning")
+            return
 
         else:
             # message = "Great Success"
-            # self.iface.messageBar().pushMessage('Success',message, level = 0 , duration = 4)
+            # self.iface.messageBar().pushMessage('Success',message, level=Qgis.MessageLevel.Info , duration = 4)
 
             self.dockwidget.results_group.setEnabled(True)
             self.dockwidget.sim_multi_model_species.setEnabled(True)
-            self.dockwidget.plot.setEnabled(True)
-            self.dockwidget.plot_species_nodes.setEnabled(True)
-            self.dockwidget.plot_species_locations.setEnabled(True)
             self.dockwidget.show_update_map.setEnabled(True)
             self.dockwidget.hour_min_max.setEnabled(True)
             self.dockwidget.sim_hour.setEnabled(True)
             self.dockwidget.select_species.setEnabled(True)
-            self.uncertainty_checkbox()
-            # Disable the plot button if no species are selected
-            if len(self.dockwidget.sim_multi_model_species.checkedItems()) == 0:
-                self.dockwidget.plot.setEnabled(False)
-            checked = self.dockwidget.plot_species_locations.isChecked()
-            self.update_plot_species_unc_state(checked)
 
             # # Disable uncertainty button if all uncertainty values are 0
             # all_uncertainties_zero = (
@@ -3354,7 +5995,7 @@ class dbpSimulator:
             # for i in range(combo.count()):
             #     item = combo.model().item(i)
             #     if item is not None:
-            #         item.setCheckState(Qt.Checked)
+            #         item.setCheckState(Qt.CheckState.Checked)
 
             self.mes = result.get("Measured_Chlorine")
             self.dataframe = result.get("Dataframe")
@@ -3367,6 +6008,12 @@ class dbpSimulator:
             self.node_id = result.get("node_id")
             self.species_names_function = result.get("species_names_function")
             self.results = result.get("results")
+            self.results_species_units = dict(getattr(self, "_pending_species_units", {}) or {})
+            self.results_sensor_data = bool(getattr(self, "_pending_sensor_data", False))
+            self.results_models = getattr(self, "_pending_models", None)
+            self.refresh_results_options()
+            self.ignore_hours()
+            self.dockwidget.storeexcel1.setEnabled(True)
             # reload
             self.load_models()
 
@@ -3381,6 +6028,7 @@ class dbpSimulator:
 
         # Create dialog
         dialog = QDialog()
+        _apply_theme(dialog)
         dialog.setWindowTitle("Type of Injection")
         dialog.resize(450, 350)
 
@@ -3388,8 +6036,8 @@ class dbpSimulator:
 
         link_label = QLabel('<a href="http://wateranalytics.org/EPANET/_sources_page.html">'
                             'EPANET Injection Types Guide</a>')
-        link_label.setTextFormat(Qt.RichText)
-        link_label.setTextInteractionFlags(Qt.TextBrowserInteraction)
+        link_label.setTextFormat(Qt.TextFormat.RichText)
+        link_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
         link_label.setOpenExternalLinks(True)
         layout.addWidget(link_label)
 
@@ -3398,9 +6046,9 @@ class dbpSimulator:
         text_edit.setText(injection_text)
         layout.addWidget(text_edit)
 
-        button_box = QDialogButtonBox(QDialogButtonBox.Ok)
+        button_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok)
         button_box.accepted.connect(dialog.accept)
         layout.addWidget(button_box)
 
         dialog.setLayout(layout)
-        dialog.exec_()
+        dialog.exec()

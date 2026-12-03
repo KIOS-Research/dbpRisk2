@@ -1,14 +1,19 @@
 # (C)Marios Kyriakou 2016
 # University of Cyprus, KIOS Research Center for Intelligent Systems and Networks
-from qgis.PyQt.QtWidgets import (QAction, QFileDialog, QMessageBox, QWidget, QWizard, QWizardPage, QVBoxLayout)
+import logging
+from qgis.PyQt.QtWidgets import (QFileDialog, QMessageBox, QWidget, QWizard, QWizardPage, QVBoxLayout)
 from qgis.PyQt.QtGui import *  # QIcon
 from qgis.PyQt.QtCore import *  # QVariant, Qt
 from qgis.core import (QgsProject, QgsLayerTreeGroup, QgsCoordinateReferenceSystem, QgsCoordinateTransform)
 from qgis.gui import QgsProjectionSelectionTreeWidget
 from .Epa2GIS import epa2gis
-from . import resources_rc
 import sys
 import os
+
+try:  # Qt6: QAction moved from QtWidgets to QtGui
+    from qgis.PyQt.QtGui import QAction
+except ImportError:
+    from qgis.PyQt.QtWidgets import QAction
 
 from qgis.PyQt import QtGui, uic, QtCore
 from qgis.PyQt.QtWidgets import QDialog
@@ -20,9 +25,14 @@ FORM_CLASS, _ = uic.loadUiType(os.path.join(
 class ExportEpanetInpFilesDialog(QDialog, FORM_CLASS):
     def __init__(self, parent=None):
         """Constructor."""
-        QDialog.__init__(self, None, QtCore.Qt.WindowStaysOnTopHint)
         super(ExportEpanetInpFilesDialog, self).__init__(parent)
+        self.setWindowFlags(self.windowFlags() | QtCore.Qt.WindowType.WindowStaysOnTopHint)
         self.setupUi(self)
+        try:  # cosmetic only
+            from ..ui_theme import apply_theme
+            apply_theme(self)
+        except Exception:
+            logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
 
 
 class CrsSelector(QWizard):
@@ -36,10 +46,10 @@ class CrsSelector(QWizard):
         elif import_export == 'Export':
             self.setWindowTitle("EXPORT EPANET INPUT FILE WITH SPECIFIC CRS")
 
-        self.setOption(QWizard.NoCancelButton, True)
-        self.setOption(QWizard.NoBackButtonOnLastPage, True)
-        self.setWindowFlags(self.windowFlags() | Qt.CustomizeWindowHint)
-        self.setWindowFlags(self.windowFlags() & ~Qt.WindowCloseButtonHint)
+        self.setOption(QWizard.WizardOption.NoCancelButton, True)
+        self.setOption(QWizard.WizardOption.NoBackButtonOnLastPage, True)
+        self.setWindowFlags(self.windowFlags() | Qt.WindowType.CustomizeWindowHint)
+        self.setWindowFlags(self.windowFlags() & ~Qt.WindowType.WindowCloseButtonHint)
 
 
 class crs_page(QWizardPage):
@@ -81,7 +91,7 @@ class ImpEpanet(object):
 
     def initGui(self):
         # Create action
-        self.action = QAction(QIcon(":/plugins/ImportEpanetInpFiles/impepanet.png"), "Import Epanet Input File",
+        self.action = QAction(QIcon(os.path.join(os.path.dirname(__file__), "impepanet.png")), "Import Epanet Input File",
                               self.iface.mainWindow())
         self.action.setWhatsThis("Import Epanet Input File")
         self.action.triggered.connect(self.run)
@@ -121,16 +131,16 @@ class ImpEpanet(object):
         msgBox = QMessageBox()
         msgBox.setWindowTitle('Plugin: ImportEpanetInpFiles')
         msgBox.setText('Shapefiles have been created successfully in folder "_shapefiles_".')
-        msgBox.exec_()
+        msgBox.exec()
 
         # Restore CRS
         QgsProject.instance().setCrs(QgsCoordinateReferenceSystem(proj_crs))
 
     def selectOutp(self):
         msgBox = QMessageBox()
-        msgBox.setIcon(QMessageBox.Warning)
+        msgBox.setIcon(QMessageBox.Icon.Warning)
         msgBox.setWindowTitle('Warning')
         msgBox.setText('Please define Epanet Inp File location.')
-        msgBox.setWindowFlags(Qt.CustomizeWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowCloseButtonHint)
-        msgBox.exec_()
+        msgBox.setWindowFlags(Qt.WindowType.CustomizeWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.WindowCloseButtonHint)
+        msgBox.exec()
         return True

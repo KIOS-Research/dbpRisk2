@@ -2,7 +2,7 @@ from qgis.PyQt.QtWidgets import QApplication
 from qgis.PyQt.QtCore import Qt
 from qgis.gui import QgsMapTool, QgsRubberBand
 from qgis.core import (QgsRectangle, QgsFeatureRequest, QgsCoordinateTransform, 
-                       QgsCoordinateReferenceSystem, QgsProject, QgsGeometry, QgsWkbTypes)
+                       QgsCoordinateReferenceSystem, QgsProject, QgsGeometry, Qgis)
 
 class SelectionTool(QgsMapTool):
     """
@@ -28,10 +28,10 @@ class SelectionTool(QgsMapTool):
         super().__init__(canvas)
         self.canvas = canvas
         self.layer = layer
-        self.setCursor(Qt.ArrowCursor)
+        self.setCursor(Qt.CursorShape.ArrowCursor)
 
         # Initialize rubber band for drag selection
-        self.rubber_band = QgsRubberBand(self.canvas, QgsWkbTypes.PolygonGeometry)
+        self.rubber_band = QgsRubberBand(self.canvas, Qgis.GeometryType.Polygon)
         # Track drag state
         self.currently_acting = False
         self.start_point = None
@@ -39,13 +39,13 @@ class SelectionTool(QgsMapTool):
 
     def canvasPressEvent(self, event):
         """Handle mouse press - start drag selection"""
-        if event.button() == Qt.LeftButton: # If mouse left click
+        if event.button() == Qt.MouseButton.LeftButton: # If mouse left click
             self.currently_acting = True
             self.start_point = event.pos()
             self.end_point = event.pos()  # Initialize end_point to start_point
             # Clear any existing rubber_band geometry 
             # and assign Polygon (rectangle)
-            self.rubber_band.reset(QgsWkbTypes.PolygonGeometry)
+            self.rubber_band.reset(Qgis.GeometryType.Polygon)
 
     def canvasMoveEvent(self, event):
         """Handle mouse move - update rubber band during drag"""
@@ -60,7 +60,7 @@ class SelectionTool(QgsMapTool):
                 rect = self.get_screen_rectangle(self.start_point, self.end_point)
                 
                 # Update rubber band
-                self.rubber_band.reset(QgsWkbTypes.PolygonGeometry)
+                self.rubber_band.reset(Qgis.GeometryType.Polygon)
                 self.rubber_band.addPoint(self.toMapCoordinates(rect.topLeft()))
                 self.rubber_band.addPoint(self.toMapCoordinates(rect.topRight()))
                 self.rubber_band.addPoint(self.toMapCoordinates(rect.bottomRight()))
@@ -69,7 +69,7 @@ class SelectionTool(QgsMapTool):
 
     def canvasReleaseEvent(self, event):
         """Handle mouse release - perform selection"""
-        if event.button() != Qt.LeftButton:
+        if event.button() != Qt.MouseButton.LeftButton:
             return   # If not mouse left click then return
             
         # Clear rubber band
@@ -93,7 +93,7 @@ class SelectionTool(QgsMapTool):
     
     def handle_click_selection(self, event):
         """Handle single click selection on nodes"""
-        ctrl_pressed = QApplication.keyboardModifiers() & Qt.ControlModifier
+        ctrl_pressed = QApplication.keyboardModifiers() & Qt.KeyboardModifier.ControlModifier
         
         # Get point in canvas coordinates (EPSG:4326)
         point_4326 = self.toMapCoordinates(event.pos())
@@ -138,7 +138,7 @@ class SelectionTool(QgsMapTool):
 
     def handle_drag_selection(self):
         """Handle drag rectangle selection"""
-        ctrl_pressed = QApplication.keyboardModifiers() & Qt.ControlModifier
+        ctrl_pressed = QApplication.keyboardModifiers() & Qt.KeyboardModifier.ControlModifier
         
         # Get screen rectangle
         screen_rect = self.get_screen_rectangle(self.start_point, self.end_point)

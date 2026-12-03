@@ -59,5 +59,10 @@ class ProcessingTask(QgsTask):
             self.exception = e
             return False  # Return False to indicate failure
 
+    def cancel(self):
+        if self.feedback is not None:
+            self.feedback.cancel()
+        super().cancel()
+
     def finished(self, result: bool):
         self.task_finished.emit(self.result, self.exception)  # Emit the result or exception when finished

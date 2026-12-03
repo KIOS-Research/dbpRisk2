@@ -1,17 +1,35 @@
 ﻿# (C)Marios Kyriakou 2016
 # University of Cyprus, KIOS Research Center for Intelligent Systems and Networks
+import logging
 from . import readEpanetFile as d
 from qgis.PyQt.QtCore import QVariant
 from qgis.PyQt.QtWidgets import QProgressBar
 from qgis.PyQt.QtGui import QIcon
 from qgis.core import Qgis, QgsFeature, QgsVectorLayer, QgsVectorFileWriter, QgsField, QgsPointXY, QgsGeometry, \
-    QgsProject, QgsCoordinateReferenceSystem, QgsLayerTreeLayer, QgsMessageLog
+    QgsProject, QgsCoordinateReferenceSystem, QgsLayerTreeLayer
 from qgis.gui import QgsMessageBar
 import collections
 import numpy as np
 import qgis.utils
 import sys
 import os
+
+if Qgis.QGIS_VERSION_INT >= 33800:
+    from qgis.PyQt.QtCore import QMetaType
+    FIELD_STRING = QMetaType.Type.QString
+    FIELD_DOUBLE = QMetaType.Type.Double
+else:
+    FIELD_STRING = QVariant.String
+    FIELD_DOUBLE = QVariant.Double
+
+
+def _write_layer(layer, file_name, driver_name):
+    """Save *layer* to disk in its own CRS (replaces the removed legacy writeAsVectorFormat call)."""
+    options = QgsVectorFileWriter.SaveVectorOptions()
+    options.driverName = driver_name
+    options.fileEncoding = "System"
+    return QgsVectorFileWriter.writeAsVectorFormatV3(
+        layer, file_name, QgsProject.instance().transformContext(), options)
 
 
 # noinspection SpellCheckingInspection
@@ -249,8 +267,8 @@ def epa2gis(inpname, epsg_crs):
                     featJ.setAttribute(w, ndDes[i])
                 prJunction.addFeatures([featJ])
 
-            except Exception as e:
-                QgsMessageLog.logMessage(f"Skipped junction feature {i}: {e}", "dbpRisk", Qgis.Warning)
+            except Exception:
+                logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
         if i < nlinkCount:
             if len(stat) == i:
                 ch = 1
@@ -286,14 +304,15 @@ def epa2gis(inpname, epsg_crs):
                         [linkID[i], ndlConn[0][i], ndlConn[1][i], stat[i], linkLengths[i], linkDiameters[i], linkRough[i],
                          linkMinorloss[i],linkDescription[i]])
                     prPipe.addFeatures([featPipe])
-            except Exception as e:
-                QgsMessageLog.logMessage(f"Skipped pipe feature {i}: {e}", "dbpRisk", Qgis.Warning)
+            except Exception:
+                logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
 
         if i < d.getBinNodeTankCount():
             p = d.getBinNodeTankIndex()[i] - 1
             try:
                 ndIndexNew = ndCoordsID.index(ndID[p])
-            except ValueError:
+            except Exception:
+                logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
                 continue
             featTank = QgsFeature()
             point = QgsPointXY(float(x[ndIndexNew]), float(y[ndIndexNew]))
@@ -307,7 +326,8 @@ def epa2gis(inpname, epsg_crs):
             p = d.getBinNodeReservoirIndex()[i] - 1
             try:
                 ndIndexNew = ndCoordsID.index(ndID[p])
-            except ValueError:
+            except Exception:
+                logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
                 continue
             feature = QgsFeature()
             point = QgsPointXY(float(x[ndIndexNew]), float(y[ndIndexNew]))
@@ -351,135 +371,135 @@ def epa2gis(inpname, epsg_crs):
         # if i < allSections[0]:
         #     mm = energy[i][0]
         #     if mm.upper() == "GLOBAL":
-        #         prE.addAttributes([QgsField("global" + energy[i][1].lower(), QVariant.String)])
+        #         prE.addAttributes([QgsField("global" + energy[i][1].lower(), FIELD_STRING)])
         #         if len(energy[i]) > 2:
         #             ppE.append(energy[i][2])
         #         else:
         #             ppE.append('')
         #     if mm.upper() == "PUMP":
-        #         prE.addAttributes([QgsField("pump", QVariant.String)])
+        #         prE.addAttributes([QgsField("pump", FIELD_STRING)])
         #         if len(energy[i]) > 2:
         #             ppE.append(energy[i][1] + ' ' + energy[i][2])
         #         else:
         #             ppE.append(energy[i][1])
         #     elif mm.upper() == "DEMAND":
         #         if energy[i][1].upper() == "CHARGE":
-        #             prE.addAttributes([QgsField("demcharge", QVariant.String)])
+        #             prE.addAttributes([QgsField("demcharge", FIELD_STRING)])
         #             if len(energy[i]) > 2:
         #                 ppE.append(energy[i][2])
         # if i < allSections[1]:
         #     mm = optReactions[i][0]
         #     if mm.upper() == "ORDER":
-        #         prO.addAttributes([QgsField("order" + optReactions[i][1].lower(), QVariant.String)])
+        #         prO.addAttributes([QgsField("order" + optReactions[i][1].lower(), FIELD_STRING)])
         #         if len(optReactions[i]) > 2:
         #             ppO.append(optReactions[i][2])
         #         else:
         #             ppO.append('')
         #     elif mm.upper() == "GLOBAL":
-        #         prO.addAttributes([QgsField("global" + optReactions[i][1].lower(), QVariant.String)])
+        #         prO.addAttributes([QgsField("global" + optReactions[i][1].lower(), FIELD_STRING)])
         #         if len(optReactions[i]) > 2:
         #             ppO.append(optReactions[i][2])
         #         else:
         #             ppO.append('')
         #     elif mm.upper() == "BULK":
-        #         prO.addAttributes([QgsField("bulk", QVariant.String)])
+        #         prO.addAttributes([QgsField("bulk", FIELD_STRING)])
         #         if len(optReactions[i]) > 2:
         #             ppO.append(optReactions[i][1] + ' ' + optReactions[i][2])
         #         else:
         #             ppO.append(optReactions[i][1])
         #     elif mm.upper() == "WALL":
-        #         prO.addAttributes([QgsField("wall", QVariant.String)])
+        #         prO.addAttributes([QgsField("wall", FIELD_STRING)])
         #         if len(optReactions[i]) > 2:
         #             ppO.append(optReactions[i][1] + ' ' + optReactions[i][2])
         #         else:
         #             ppO.append(optReactions[i][1])
         #     elif mm.upper() == "TANK":
-        #         prO.addAttributes([QgsField("tank", QVariant.String)])
+        #         prO.addAttributes([QgsField("tank", FIELD_STRING)])
         #         if len(optReactions[i]) > 2:
         #             ppO.append(optReactions[i][1] + ' ' + optReactions[i][2])
         #         else:
         #             ppO.append(optReactions[i][1])
         #     elif mm.upper() == "LIMITING":
         #         if optReactions[i][1].upper() == "POTENTIAL":
-        #             prO.addAttributes([QgsField("limpotent", QVariant.String)])
+        #             prO.addAttributes([QgsField("limpotent", FIELD_STRING)])
         #             if len(optReactions[i]) > 2:
         #                 ppO.append(optReactions[i][2])
         #     elif mm.upper() == "ROUGHNESS":
         #         if optReactions[i][1].upper() == "CORRELATION":
-        #             prO.addAttributes([QgsField("roughcorr", QVariant.String)])
+        #             prO.addAttributes([QgsField("roughcorr", FIELD_STRING)])
         #             if len(optReactions[i]) > 2:
         #                 ppO.append(optReactions[i][2])
         # if i < allSections[13]:
         #     mm = times[i][0]
         #     if mm.upper() == "DURATION":
-        #         prTimes.addAttributes([QgsField("duration", QVariant.String)])
+        #         prTimes.addAttributes([QgsField("duration", FIELD_STRING)])
         #         ppTimes.append(times[i][1])
         #     if mm.upper() == "HYDRAULIC":
-        #         prTimes.addAttributes([QgsField("hydstep", QVariant.String)])
+        #         prTimes.addAttributes([QgsField("hydstep", FIELD_STRING)])
         #         ppTimes.append(times[i][2])
         #     elif mm.upper() == "QUALITY":
-        #         prTimes.addAttributes([QgsField("qualstep", QVariant.String)])
+        #         prTimes.addAttributes([QgsField("qualstep", FIELD_STRING)])
         #         ppTimes.append(times[i][2])
         #     elif mm.upper() == "RULE":
-        #         prTimes.addAttributes([QgsField("rulestep", QVariant.String)])
+        #         prTimes.addAttributes([QgsField("rulestep", FIELD_STRING)])
         #         ppTimes.append(times[i][2])
         #     elif mm.upper() == "PATTERN":
         #         if times[i][1].upper() == "TIMESTEP":
-        #             prTimes.addAttributes([QgsField("patstep", QVariant.String)])
+        #             prTimes.addAttributes([QgsField("patstep", FIELD_STRING)])
         #             ppTimes.append(times[i][2])
         #         if times[i][1].upper() == "START":
-        #             prTimes.addAttributes([QgsField("patstart", QVariant.String)])
+        #             prTimes.addAttributes([QgsField("patstart", FIELD_STRING)])
         #             ppTimes.append(times[i][2])
         #     elif mm.upper() == "REPORT":
         #         if times[i][1].upper() == "TIMESTEP":
-        #             prTimes.addAttributes([QgsField("repstep", QVariant.String)])
+        #             prTimes.addAttributes([QgsField("repstep", FIELD_STRING)])
         #             ppTimes.append(times[i][2])
         #         if times[i][1].upper() == "START":
-        #             prTimes.addAttributes([QgsField("repstart", QVariant.String)])
+        #             prTimes.addAttributes([QgsField("repstart", FIELD_STRING)])
         #             ppTimes.append(times[i][2])
         #     elif mm.upper() == "START":
         #         if times[i][1].upper() == "CLOCKTIME":
-        #             prTimes.addAttributes([QgsField("startclock", QVariant.String)])
+        #             prTimes.addAttributes([QgsField("startclock", FIELD_STRING)])
         #             if len(times[i]) > 3:
         #                 ppTimes.append(times[i][2] + ' ' + times[i][3])
         #             else:
         #                 ppTimes.append(times[i][2])
         #     elif mm.upper() == "STATISTIC":
-        #         prTimes.addAttributes([QgsField("statistic", QVariant.String)])
+        #         prTimes.addAttributes([QgsField("statistic", FIELD_STRING)])
         #         if times[i][1].upper() == 'NONE' or times[i][1].upper() == 'AVERAGE' or times[i][1].upper() \
         #                 == 'MINIMUM' or times[i][1].upper() == 'MAXIMUM' or times[i][1].upper() == 'RANGE':
         #             ppTimes.append(times[i][1])
         # if i < allSections[14]:
         #     mm = report[i][0]
         #     if mm.upper() == "PAGESIZE":
-        #         prRep.addAttributes([QgsField("pagesize", QVariant.String)])
+        #         prRep.addAttributes([QgsField("pagesize", FIELD_STRING)])
         #         ppRep.append(report[i][1])
         #     if mm.upper() == "FILE":
-        #         prRep.addAttributes([QgsField("filename", QVariant.String)])
+        #         prRep.addAttributes([QgsField("filename", FIELD_STRING)])
         #         ppRep.append(report[i][1])
         #     elif mm.upper() == "STATUS":
-        #         prRep.addAttributes([QgsField("status", QVariant.String)])
+        #         prRep.addAttributes([QgsField("status", FIELD_STRING)])
         #         ppRep.append(report[i][1])
         #     elif mm.upper() == "SUMMARY":
-        #         prRep.addAttributes([QgsField("summary", QVariant.String)])
+        #         prRep.addAttributes([QgsField("summary", FIELD_STRING)])
         #         ppRep.append(report[i][1])
         #     elif mm.upper() == "ENERGY":
-        #         prRep.addAttributes([QgsField("energy", QVariant.String)])
+        #         prRep.addAttributes([QgsField("energy", FIELD_STRING)])
         #         ppRep.append(report[i][1])
         #     elif mm.upper() == "NODES":
-        #         prRep.addAttributes([QgsField("nodes", QVariant.String)])
+        #         prRep.addAttributes([QgsField("nodes", FIELD_STRING)])
         #         if len(report[i]) > 2:
         #             ppRep.append(report[i][1] + ' ' + report[i][2])
         #         else:
         #             ppRep.append(report[i][1])
         #     elif mm.upper() == "LINKS":
-        #         prRep.addAttributes([QgsField("links", QVariant.String)])
+        #         prRep.addAttributes([QgsField("links", FIELD_STRING)])
         #         if len(report[i]) > 2:
         #             ppRep.append(report[i][1] + ' ' + report[i][2])
         #         else:
         #             ppRep.append(report[i][1])
         #     else:
-        #         prRep.addAttributes([QgsField(mm.lower(), QVariant.String)])
+        #         prRep.addAttributes([QgsField(mm.lower(), FIELD_STRING)])
         #         if len(report[i]) > 2:
         #             ppRep.append(report[i][1] + ' ' + report[i][2])
         #         else:
@@ -487,16 +507,16 @@ def epa2gis(inpname, epsg_crs):
         # if i < allSections[15]:
         #     mm = options[i][0]
         #     if mm.upper() == "UNITS":
-        #         prOpt.addAttributes([QgsField("units", QVariant.String)])
+        #         prOpt.addAttributes([QgsField("units", FIELD_STRING)])
         #         ppOpt.append(options[i][1])
         #     if mm.upper() == "HYDRAULICS":
-        #         prOpt.addAttributes([QgsField("hydraulics", QVariant.String)])
+        #         prOpt.addAttributes([QgsField("hydraulics", FIELD_STRING)])
         #         if len(options[i]) > 2:
         #             ppOpt.append(options[i][1] + ' ' + options[i][2])
         #         else:
         #             ppOpt.append(options[i][1])
         #     elif mm.upper() == "QUALITY":
-        #         prOpt.addAttributes([QgsField("quality", QVariant.String)])
+        #         prOpt.addAttributes([QgsField("quality", FIELD_STRING)])
         #         if len(options[i]) > 2:
         #             ppOpt.append(options[i][1] + ' ' + options[i][2])
         #         elif len(options[i]) > 3:
@@ -504,55 +524,55 @@ def epa2gis(inpname, epsg_crs):
         #         else:
         #             ppOpt.append(options[i][1])
         #     elif mm.upper() == "VISCOSITY":
-        #         prOpt.addAttributes([QgsField("viscosity", QVariant.String)])
+        #         prOpt.addAttributes([QgsField("viscosity", FIELD_STRING)])
         #         ppOpt.append(options[i][1])
         #     elif mm.upper() == "DIFFUSIVITY":
-        #         prOpt.addAttributes([QgsField("diffusivity", QVariant.String)])
+        #         prOpt.addAttributes([QgsField("diffusivity", FIELD_STRING)])
         #         ppOpt.append(options[i][1])
         #     elif mm.upper() == "SPECIFIC":
         #         if options[i][1].upper() == "GRAVITY":
-        #             prOpt.addAttributes([QgsField("specgrav", QVariant.String)])
+        #             prOpt.addAttributes([QgsField("specgrav", FIELD_STRING)])
         #             ppOpt.append(options[i][2])
         #     elif mm.upper() == "TRIALS":
-        #         prOpt.addAttributes([QgsField("trials", QVariant.String)])
+        #         prOpt.addAttributes([QgsField("trials", FIELD_STRING)])
         #         ppOpt.append(options[i][1])
         #     elif mm.upper() == "HEADLOSS":
-        #         prOpt.addAttributes([QgsField("headloss", QVariant.String)])
+        #         prOpt.addAttributes([QgsField("headloss", FIELD_STRING)])
         #         ppOpt.append(options[i][1])
         #     elif mm.upper() == "ACCURACY":
-        #         prOpt.addAttributes([QgsField("accuracy", QVariant.String)])
+        #         prOpt.addAttributes([QgsField("accuracy", FIELD_STRING)])
         #         ppOpt.append(options[i][1])
         #     elif mm.upper() == "UNBALANCED":
-        #         prOpt.addAttributes([QgsField("unbalanced", QVariant.String)])
+        #         prOpt.addAttributes([QgsField("unbalanced", FIELD_STRING)])
         #         if len(options[i]) > 2:
         #             ppOpt.append(options[i][1] + ' ' + options[i][2])
         #         else:
         #             ppOpt.append(options[i][1])
         #     elif mm.upper() == "PATTERN":
-        #         prOpt.addAttributes([QgsField("patid", QVariant.String)])
+        #         prOpt.addAttributes([QgsField("patid", FIELD_STRING)])
         #         ppOpt.append(options[i][1])
         #     elif mm.upper() == "TOLERANCE":
-        #         prOpt.addAttributes([QgsField("tolerance", QVariant.String)])
+        #         prOpt.addAttributes([QgsField("tolerance", FIELD_STRING)])
         #         ppOpt.append(options[i][1])
         #     elif mm.upper() == "MAP":
-        #         prOpt.addAttributes([QgsField("map", QVariant.String)])
+        #         prOpt.addAttributes([QgsField("map", FIELD_STRING)])
         #         ppOpt.append(options[i][1])
         #     elif mm.upper() == "DEMAND":
         #         if options[i][1].upper() == "MULTIPLIER":
-        #             prOpt.addAttributes([QgsField("demmult", QVariant.String)])
+        #             prOpt.addAttributes([QgsField("demmult", FIELD_STRING)])
         #             ppOpt.append(options[i][2])
         #     elif mm.upper() == "EMITTER":
         #         if options[i][1].upper() == "EXPONENT":
-        #             prOpt.addAttributes([QgsField("emitexp", QVariant.String)])
+        #             prOpt.addAttributes([QgsField("emitexp", FIELD_STRING)])
         #             ppOpt.append(options[i][2])
         #     elif mm.upper() == "CHECKFREQ":
-        #         prOpt.addAttributes([QgsField("checkfreq", QVariant.String)])
+        #         prOpt.addAttributes([QgsField("checkfreq", FIELD_STRING)])
         #         ppOpt.append(options[i][1])
         #     elif mm.upper() == "MAXCHECK":
-        #         prOpt.addAttributes([QgsField("maxcheck", QVariant.String)])
+        #         prOpt.addAttributes([QgsField("maxcheck", FIELD_STRING)])
         #         ppOpt.append(options[i][1])
         #     elif mm.upper() == "DAMPLIMIT":
-        #         prOpt.addAttributes([QgsField("damplimit", QVariant.String)])
+        #         prOpt.addAttributes([QgsField("damplimit", FIELD_STRING)])
         #         ppOpt.append(options[i][1])
 
     # try:
@@ -664,7 +684,8 @@ def epa2gis(inpname, epsg_crs):
             try:
                 point1 = QgsPointXY(float(x[ndCoordsID.index(d.getBinLinkFromNode()[p])]), float(y[ndCoordsID.index(d.getBinLinkFromNode()[p])]))
                 point2 = QgsPointXY(float(x[ndCoordsID.index(d.getBinLinkToNode()[p])]), float(y[ndCoordsID.index(d.getBinLinkToNode()[p])]))
-            except ValueError:
+            except Exception:
+                logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
                 continue
             feature = QgsFeature()
             feature.setGeometry(QgsGeometry.fromPolylineXY([point1, point2]))
@@ -674,8 +695,7 @@ def epa2gis(inpname, epsg_crs):
                  linkMinorloss[i], linkDescription[i]])
             prValve.addFeatures([feature])
 
-    QgsVectorFileWriter.writeAsVectorFormat(posValve, saveFile + "_valves" + '.shp', "System",
-                                            QgsCoordinateReferenceSystem(posValve.crs().authid()), "ESRI Shapefile")
+    _write_layer(posValve, saveFile + "_valves" + '.shp', "ESRI Shapefile")
     ll = QgsVectorLayer(saveFile + "_valves" + '.shp', inpname[:len(inpname) - 4] + "_valves", "ogr")
     QgsProject.instance().addMapLayer(ll, False)
     nvalves = QgsLayerTreeLayer(ll)
@@ -755,7 +775,8 @@ def epa2gis(inpname, epsg_crs):
             try:
                 point1 = QgsPointXY(float(x[ndCoordsID.index(d.getBinLinkFromNode()[p])]), float(y[ndCoordsID.index(d.getBinLinkFromNode()[p])]))
                 point2 = QgsPointXY(float(x[ndCoordsID.index(d.getBinLinkToNode()[p])]), float(y[ndCoordsID.index(d.getBinLinkToNode()[p])]))
-            except ValueError:
+            except Exception:
+                logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
                 continue
             feature = QgsFeature()
             feature.setGeometry(QgsGeometry.fromPolylineXY([point1, point2]))
@@ -783,8 +804,8 @@ def epa2gis(inpname, epsg_crs):
             feature.setAttribute(5, Curve)
             try:
                 feature.setAttribute(6, pumpdescription[i])
-            except IndexError:
-                pass
+            except Exception:
+                logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
 
             if 'curveIndex' in locals():
                 if d.getBinCurveCount() == 1:
@@ -803,8 +824,7 @@ def epa2gis(inpname, epsg_crs):
 
             prPump.addFeatures([feature])
 
-    QgsVectorFileWriter.writeAsVectorFormat(posPump,saveFile+"_pumps"+'.shp', "System",
-                                            QgsCoordinateReferenceSystem(posPump.crs().authid()), "ESRI Shapefile")
+    _write_layer(posPump, saveFile+"_pumps"+'.shp', "ESRI Shapefile")
     ll = QgsVectorLayer(saveFile + "_pumps" + '.shp', inpname[:len(inpname) - 4] + "_pumps", "ogr")
     QgsProject.instance().addMapLayer(ll, False)
     npump = QgsLayerTreeLayer(ll)
@@ -813,8 +833,7 @@ def epa2gis(inpname, epsg_crs):
     ll.loadNamedStyle(plugin_path + "/qmls/" + 'pumpsline' + ".qml")
     ll.triggerRepaint()
 
-    QgsVectorFileWriter.writeAsVectorFormat(posPipe,saveFile+"_pipes"+'.shp', "System",
-                                            QgsCoordinateReferenceSystem(posPipe.crs().authid()), "ESRI Shapefile")
+    _write_layer(posPipe, saveFile+"_pipes"+'.shp', "ESRI Shapefile")
     ll = QgsVectorLayer(saveFile + "_pipes" + '.shp', inpname[:len(inpname) - 4] + "_pipes", "ogr")
     QgsProject.instance().addMapLayer(ll, False)
     npipe = QgsLayerTreeLayer(ll)
@@ -824,8 +843,7 @@ def epa2gis(inpname, epsg_crs):
     ll.triggerRepaint()
     iface.mapCanvas().setExtent(ll.extent())
 
-    QgsVectorFileWriter.writeAsVectorFormat(posJunction,saveFile+"_junctions"+'.shp', "System",
-                                            QgsCoordinateReferenceSystem(posJunction.crs().authid()), "ESRI Shapefile")
+    _write_layer(posJunction, saveFile+"_junctions"+'.shp', "ESRI Shapefile")
     ll = QgsVectorLayer(saveFile + "_junctions" + '.shp', inpname[:len(inpname) - 4] + "_junctions", "ogr")
     QgsProject.instance().addMapLayer(ll, False)
     njunc = QgsLayerTreeLayer(ll)
@@ -834,8 +852,7 @@ def epa2gis(inpname, epsg_crs):
     ll.loadNamedStyle(plugin_path + "/qmls/" + 'junctions' + ".qml")
     ll.triggerRepaint()
 
-    QgsVectorFileWriter.writeAsVectorFormat(posTank, saveFile + "_tanks" + '.shp', "System",
-                                            QgsCoordinateReferenceSystem(posTank.crs().authid()), "ESRI Shapefile")
+    _write_layer(posTank, saveFile + "_tanks" + '.shp', "ESRI Shapefile")
     ll = QgsVectorLayer(saveFile + "_tanks" + '.shp', inpname[:len(inpname) - 4] + "_tanks", "ogr")
     QgsProject.instance().addMapLayer(ll, False)
     ntanks = QgsLayerTreeLayer(ll)
@@ -844,8 +861,7 @@ def epa2gis(inpname, epsg_crs):
     ll.loadNamedStyle(plugin_path + "/qmls/" + 'tanks' + ".qml")
     ll.triggerRepaint()
 
-    QgsVectorFileWriter.writeAsVectorFormat(posReservoirs, saveFile + "_reservoirs" + '.shp', "System",
-                                            QgsCoordinateReferenceSystem(posReservoirs.crs().authid()), "ESRI Shapefile")
+    _write_layer(posReservoirs, saveFile + "_reservoirs" + '.shp', "ESRI Shapefile")
     ll = QgsVectorLayer(saveFile + "_reservoirs" + '.shp', inpname[:len(inpname) - 4] + "_reservoirs", "ogr")
     QgsProject.instance().addMapLayer(ll, False)
     nres = QgsLayerTreeLayer(ll)
@@ -862,8 +878,7 @@ def writeDBF(pos, pp, pr, save_file, inpname, param, idx):
         feat.setAttributes(pp[i])
         pr.addFeatures([feat])
     epsgCode = pos.crs().authid()
-    QgsVectorFileWriter.writeAsVectorFormat(pos, save_file + param + '.dbf', "System",
-                                            QgsCoordinateReferenceSystem(epsgCode), "DBF file")
+    _write_layer(pos, save_file + param + '.dbf', "DBF file")
     ll = QgsVectorLayer(save_file + param + '.dbf', inpname[:len(inpname) - 4] + param, "ogr")
     QgsProject.instance().addMapLayer(ll, False)
     nn = QgsLayerTreeLayer(ll)
@@ -874,6 +889,6 @@ def writeDBF(pos, pp, pr, save_file, inpname, param, idx):
 def createColumnsAttrb(pr, fields, fields_code):
     for i in range(len(fields_code)):
         if fields_code[i] == 0:
-            pr.addAttributes([QgsField(fields[i].lower(), QVariant.String)])
+            pr.addAttributes([QgsField(fields[i].lower(), FIELD_STRING)])
         else:
-            pr.addAttributes([QgsField(fields[i].lower(), QVariant.Double, 'double', 20, 6)])
+            pr.addAttributes([QgsField(fields[i].lower(), FIELD_DOUBLE, 'double', 20, 6)])

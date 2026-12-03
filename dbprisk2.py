@@ -27,13 +27,14 @@ from typing import List
 # -------- Minimal additions: rewrite/run .bat and check requirements ----------
 import os
 import re
+import traceback
 from qgis.PyQt.QtWidgets import QMessageBox
 from qgis.core import QgsMessageLog, Qgis, QgsApplication
 # -----------------------------------------------------------------------------
 
-PLUGIN_TAG = "dbpRisk"
+PLUGIN_TAG = "dbpRisk2"
 
-def log(msg, lvl=Qgis.Info):
+def log(msg, lvl=Qgis.MessageLevel.Info):
     QgsMessageLog.logMessage(str(msg), PLUGIN_TAG, lvl)
 
 SUBPLUGINS = ["dbpriskapp", "dbpSimulatorUI"]
@@ -72,18 +73,58 @@ def _parse_requirement_names(req_file: str):
         # Silent skip on any error
         return []
 
+def _parse_minimum_versions(req_file: str):
+    """Return {distribution name: minimum version} for the 'name>=x' lines of requirements.txt."""
+    minimums = {}
+    try:
+        with open(req_file, "r", encoding="utf-8", errors="ignore") as f:
+            for raw in f:
+                m = re.match(r"^\s*([A-Za-z0-9._-]+)\s*>=\s*([0-9][0-9A-Za-z.]*)", raw)
+                if m:
+                    minimums[m.group(1)] = m.group(2)
+    except OSError:
+        log(f"Could not read {req_file}", Qgis.MessageLevel.Warning)
+    return minimums
+
+
+def _version_tuple(text: str):
+    """'3.1.2' -> (3, 1, 2); stops at the first part that is not a number ('2.0rc1' -> (2, 0))."""
+    parts = []
+    for part in text.split("."):
+        digits = re.match(r"\d+", part)
+        if not digits:
+            break
+        parts.append(int(digits.group()))
+        if digits.group() != part:
+            break
+    return tuple(parts)
+
+
 def _missing_imports(req_file: str):
     """
-    Try importing modules for each requirement (dash->underscore). If import fails, mark missing.
-    Version specs are ignored; installer handles versions.
+    Return the requirements that are not installed, or installed in a version older than
+    the 'name>=x' minimum of requirements.txt (e.g. "openpyxl 3.1.2 (needs >=3.1.5)").
+    Nothing is imported: only the installed package metadata is read.
     """
+    from importlib.metadata import PackageNotFoundError, version
+    from importlib.util import find_spec
+
+    minimums = _parse_minimum_versions(req_file)
     missing = []
     for dist in _parse_requirement_names(req_file):
         modname = dist.replace("-", "_")
-        try:
-            importlib.import_module(modname)
-        except Exception:
+        if find_spec(modname) is None:
             missing.append(dist)
+            continue
+        needed = minimums.get(dist)
+        if not needed:
+            continue
+        try:
+            installed = version(dist)
+        except PackageNotFoundError:
+            continue  # importable but without metadata (e.g. bundled): nothing to compare
+        if _version_tuple(installed) < _version_tuple(needed):
+            missing.append(f"{dist} {installed} (needs >={needed})")
     return missing
 # -----------------------------------------------------------------------------
 
@@ -113,6 +154,7 @@ SET "PATH=%OSGEO4W_ROOT%\\bin;%PATH%"
 
 IF EXIST "%OSGEO4W_ROOT%\\bin\\o4w_env.bat" CALL "%OSGEO4W_ROOT%\\bin\\o4w_env.bat"
 IF EXIST "%OSGEO4W_ROOT%\\bin\\qt5_env.bat" CALL "%OSGEO4W_ROOT%\\bin\\qt5_env.bat"
+IF EXIST "%OSGEO4W_ROOT%\\bin\\qt6_env.bat" CALL "%OSGEO4W_ROOT%\\bin\\qt6_env.bat"
 
 REM Ensure QGIS libs/plugins on PATH
 SET "PATH=%QGIS_PREFIX_PATH%\\bin;%PATH%"
@@ -121,11 +163,33 @@ SET "QT_PLUGIN_PATH=%QGIS_PREFIX_PATH%\\qtplugins;%QT_PLUGIN_PATH%"
 REM Use Python that ships with this QGIS
 SET "PYEXE={python_exe}"
 
-REM Bootstrap pip and install from requirements.txt next to this .bat
-"%PYEXE%" -m ensurepip --upgrade
-"%PYEXE%" -m pip install --upgrade pip
-"%PYEXE%" -m pip install -r "%~dp0requirements.txt"
+ECHO dbpRisk 2.0 - install or upgrade the Python packages for this QGIS
+ECHO   QGIS:   {Qgis.QGIS_VERSION.split("-")[0]}
+ECHO   Python: %PYEXE%
+ECHO.
 
+REM Packages that QGIS has already loaded cannot be replaced while it runs
+tasklist /FO CSV /NH | findstr /I "qgis" >NUL
+IF NOT ERRORLEVEL 1 (
+    ECHO QGIS is still running. Close every QGIS window, then press a key to continue.
+    PAUSE >NUL
+)
+
+REM pip ships with QGIS; bootstrap it only if it is missing
+"%PYEXE%" -m pip --version >NUL 2>&1 || "%PYEXE%" -m ensurepip
+
+REM Install the missing packages and upgrade the ones older than requirements.txt asks
+"%PYEXE%" -m pip install --disable-pip-version-check -r "%~dp0requirements.txt"
+SET "RESULT=%ERRORLEVEL%"
+
+ECHO.
+IF "%RESULT%"=="0" (
+    ECHO Done. Start QGIS again to use dbpRisk 2.0.
+) ELSE (
+    ECHO Installation FAILED ^(pip exit code %RESULT%^). See the messages above.
+)
+ECHO.
+PAUSE
 ENDLOCAL
 """
     try:
@@ -133,7 +197,7 @@ ENDLOCAL
             f.write(bat)
         log(f"Installer .bat updated for this QGIS at: {bat_path}")
     except Exception as e:
-        log(f"Failed to write {bat_path}: {e}", Qgis.Critical)
+        log(f"Failed to write {bat_path}: {e}", Qgis.MessageLevel.Critical)
     return bat_path
 
 
@@ -147,19 +211,29 @@ class _Wrap:
         self.mod = None
         self.inst = None
 
+    def _notify(self, text: str):
+        try:
+            self.iface.messageBar().pushMessage(
+                "dbpRisk 2.0", f"'{self.pkg}' {text} (see Log Messages > {PLUGIN_TAG})",
+                level=Qgis.MessageLevel.Critical, duration=0)
+        except Exception as e:
+            log(f"Could not show the message bar notice: {e}", Qgis.MessageLevel.Warning)
+
     def load(self) -> bool:
         try:
             self.mod = importlib.import_module(f".{self.pkg}", __package__)
         except Exception as e:
-            log(f"Import failed for '{self.pkg}': {e}", Qgis.Critical)
+            log(f"Import failed for '{self.pkg}': {e}\n{traceback.format_exc()}", Qgis.MessageLevel.Critical)
+            self._notify(f"could not be loaded: {e}")
             return False
         if not hasattr(self.mod, "classFactory"):
-            log(f"'{self.pkg}' missing classFactory(iface)", Qgis.Critical)
+            log(f"'{self.pkg}' missing classFactory(iface)", Qgis.MessageLevel.Critical)
             return False
         try:
             self.inst = self.mod.classFactory(self.iface)
         except Exception as e:
-            log(f"classFactory() error in '{self.pkg}': {e}", Qgis.Critical)
+            log(f"classFactory() error in '{self.pkg}': {e}\n{traceback.format_exc()}", Qgis.MessageLevel.Critical)
+            self._notify(f"could not be started: {e}")
             return False
         return True
 
@@ -169,7 +243,8 @@ class _Wrap:
                 self.inst.initGui()
                 log(f"initGui OK: {self.pkg}")
             except Exception as e:
-                log(f"initGui failed: {self.pkg}: {e}", Qgis.Critical)
+                log(f"initGui failed: {self.pkg}: {e}\n{traceback.format_exc()}", Qgis.MessageLevel.Critical)
+                self._notify(f"failed while building its interface: {e}")
 
     def unload(self):
         if hasattr(self.inst, "unload"):
@@ -177,7 +252,7 @@ class _Wrap:
                 self.inst.unload()
                 log(f"unload OK: {self.pkg}")
             except Exception as e:
-                log(f"unload failed: {self.pkg}: {e}", Qgis.Critical)
+                log(f"unload failed: {self.pkg}: {e}", Qgis.MessageLevel.Critical)
 
 
 class dbpRisk2Plugin:
@@ -203,7 +278,7 @@ class dbpRisk2Plugin:
         QMessageBox.warning(
             self.iface.mainWindow(),
             "Missing Python packages",
-            "This plugin needs some Python packages that aren’t installed:\n\n"
+            "This plugin needs some Python packages that aren’t installed or are too old:\n\n"
             + "\n".join(missing)
             + "\n\nTo install them for this QGIS "
             + f"(detected QGIS: {Qgis.QGIS_VERSION}), run this installer yourself "
@@ -221,7 +296,7 @@ class dbpRisk2Plugin:
                 self.children.append(w)
                 w.init_gui()
             else:
-                log(f"Skipped '{name}' due to load error", Qgis.Warning)
+                log(f"Skipped '{name}' due to load error", Qgis.MessageLevel.Warning)
 
     def unload(self):
         for w in reversed(self.children):

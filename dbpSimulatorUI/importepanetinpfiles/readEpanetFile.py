@@ -1,4 +1,5 @@
 # Read Epanet File
+import logging
 import os
 
 
@@ -822,16 +823,16 @@ def getBinInfo():
                     try:
                         index_semicolons = s1.index(';')
                         BinLinkPumpDescription.append(s1[index_semicolons + 1:])
-                    except ValueError:
-                        pass
+                    except Exception:
+                        logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
 
                     try:
                         index_ = mm.index('POWER')
                         if mm[index_ + 1].isdigit() == True:
                             BinLinkPumpPower.append((mm[index_ + 1]))
                             BinLinkPumpNameIDPower.append(mm[0])
-                    except (ValueError, IndexError):
-                        pass
+                    except Exception:
+                        logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
 
                     try:
                         index_ = mm.index('HEAD')

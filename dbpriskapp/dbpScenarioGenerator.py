@@ -26,6 +26,7 @@ __author__ = 'KIOS Smart Water Team'
 __date__ = '2025-06-12'
 __copyright__ = '(C) 2025 by KIOS Smart Water Team'
 
+import logging
 import os
 import traceback
 
@@ -34,10 +35,10 @@ import numpy as np
 import pandas as pd
 
 try:
-    from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
+    from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
     from matplotlib.figure import Figure
-except ImportError:
-    pass
+except Exception:
+    logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
 from epyt import epanet
 
 
@@ -63,7 +64,8 @@ class WaterQualitySimulation:
                  Demand_Uncertainty = [],
                  Input_Type = [],
                  scenario_id = [],
-                 feedback = None
+                 feedback = None,
+                 start_time = None
                  ):
         """
         Initializes a Water Quality Simulation scenario set.
@@ -151,6 +153,7 @@ class WaterQualitySimulation:
         self.custom_pattern_file = custom_pattern_file_path
         self.monte_carlo_simulations = monte_carlo_simulations
         self.feedback = feedback
+        self.start_time = start_time
         #LOAD
         #self.DMAcenterorganics = self.load_data(excel_file, 'DMA_DP1')
         # self.dataf = self.load_data_from_df(excel_file, "FCL")
@@ -179,8 +182,17 @@ class WaterQualitySimulation:
         parameter : str, optional
             The name of the parameter to filter by (default is 'FCL').
         """
+        if not self.has_sensor_data(df):
+            self.title = ""
+            self.plot_times = {}
+            return {}
+
         # Ensure 'time' is datetime
         df['time'] = pd.to_datetime(df['time'], errors='coerce')
+        for col in ('parameter', 'sensorlocation'):
+            if col in df.columns:
+                s = df[col]
+                df[col] = s.where(s.isna(), s.astype(str).str.strip())
         unique_locations = df['sensorlocation'].unique()
         all_data = {}
         self.title = ""
@@ -217,6 +229,45 @@ class WaterQualitySimulation:
 
         return all_data
 
+    @staticmethod
+    def has_sensor_data(df):
+        return (isinstance(df, pd.DataFrame) and not df.empty and
+                {'time', 'value', 'parameter', 'sensorlocation'}.issubset(df.columns))
+
+    def simulation_times(self, seconds):
+        start = None
+        if self.start_time is not None:
+            start = pd.to_datetime(self.start_time, errors='coerce')
+        if (start is None or pd.isna(start)) and self.has_sensor_data(self.excel_file):
+            first = pd.to_datetime(self.excel_file['time'], errors='coerce').min()
+            if not pd.isna(first):
+                start = first.floor('D')
+        if start is None or pd.isna(start):
+            start = pd.Timestamp.today().normalize()
+        offsets = np.asarray(seconds, dtype='float64').round().astype('int64').astype('timedelta64[s]')
+        return (np.datetime64(pd.Timestamp(start).to_datetime64(), 's') + offsets).astype('datetime64[ns]')
+
+    def missing_pattern_message(self, parameter, location):
+        """Explain which parameter/sensor-location pair is missing from the sensor data."""
+        df = self.excel_file
+        if not self.has_sensor_data(df):
+            return (f"The scenario uses the pattern {parameter}({location}) from the sensor data, "
+                    f"but no sensor data is loaded.\nLoad the sensor data first (Load Data), or change "
+                    f"this action to a constant value (Pattern: None) or a custom pattern file.")
+        try:
+            at_loc = sorted(df.loc[df['sensorlocation'] == location, 'parameter'].dropna().astype(str).unique())
+            locations = sorted(df['sensorlocation'].dropna().astype(str).unique())
+        except Exception:
+            at_loc, locations = [], []
+        msg = (f"The scenario uses the pattern {parameter}({location}), but the sensor data has no "
+               f"'{parameter}' values at '{location}'.")
+        if at_loc:
+            msg += f"\nParameters available at {location}: {', '.join(at_loc)}."
+        elif locations:
+            msg += f"\nSensor locations in the data: {', '.join(locations)}."
+        msg += "\nRename the parameter in the scenario or in the sensor data so they match."
+        return msg
+
     def fetch_custom_values(self, custom_excelfile):
         df = pd.read_csv(custom_excelfile, header=None)
         values = df.iloc[:, 0].dropna().tolist()  # Get all values from column B change it to 0 for column A
@@ -231,12 +282,10 @@ class WaterQualitySimulation:
                 try:
                     self.G.unloadMSX()
                     self.G.unload()
-                except Exception as e:
-                    if self.feedback is not None:
-                        self.feedback.pushInfo(f"Nothing to unload: {e}")
-        except Exception as e:
-            if self.feedback is not None:
-                self.feedback.pushInfo(f"Could not check for existing MSX project: {e}")
+                except Exception:
+                    logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)  # Ignore errors if nothing was loaded
+        except Exception:
+            logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
         if self.feedback is not None:
             self.feedback.setProgress(10)
             self.feedback.pushInfo(
@@ -258,6 +307,20 @@ class WaterQualitySimulation:
         # print("Setting up simulation...")
         self.G.setTimeSimulationDuration(self.t_sim)
         # self.G.setMSXTimeStep(self.msx_timestep)
+        try:
+            self._apply_actions()
+        except Exception:
+            self._unload_models()
+            raise
+
+    def _unload_models(self):
+        for unload in ("unloadMSX", "unload"):
+            try:
+                getattr(self.G, unload)()
+            except Exception:
+                logging.getLogger("dbpRisk").debug("Ignored error", exc_info=True)
+
+    def _apply_actions(self):
         for i in range(len(self.Input_Type)):
             uncertainty = self.MSX_uncertainty[i]
             input_type = self.Input_Type[i]
@@ -273,7 +336,12 @@ class WaterQualitySimulation:
                 if self.multiplication_pattern and self.multiplication_pattern[i]:
                     multiplication_pattern = self.multiplication_pattern[i]
                     multiplication_sensor_location = self.multiplication_sensors[i]
+                    multiplication_pattern = str(multiplication_pattern).strip()
+                    multiplication_sensor_location = str(multiplication_sensor_location or "").strip()
                     dataf = self.load_data_from_df(self.excel_file, multiplication_pattern)
+                    if multiplication_sensor_location not in dataf:
+                        raise ValueError(self.missing_pattern_message(multiplication_pattern,
+                                                                      multiplication_sensor_location))
                     sensor_data = dataf[multiplication_sensor_location]
                     pat_values = sensor_data
                 else:
@@ -324,7 +392,9 @@ class WaterQualitySimulation:
                 init_value = self.initial_concentration[i]
 
                 # Warning in case the parse is wrong or csv.
-                if node_index is None or species_index is None or init_value is None:
+                # ("all_nodes_initial" has no single node index by design)
+                if (node_index is None and node != "all_nodes_initial") or species_index is None \
+                        or init_value is None:
                     print(f"[Warning] Missing data for Scenario {i}. Skipping initial concentration.")
                     continue
                 values = self.G.getMSXNodeInitqualValue()
@@ -410,6 +480,62 @@ class WaterQualitySimulation:
 
         return pmulti, ub, lb, meanb
 
+    def computed_quality_node(self, progress_from=20, progress_to=95):
+        G = self.G
+        n_runs = max(1, getattr(self, "_n_runs", 1))
+        run_no = getattr(self, "_run_no", 0)
+        span = (progress_to - progress_from) / n_runs
+        p0 = progress_from + span * run_no
+        self._run_no = run_no + 1
+        fb = self.feedback
+        if fb is not None:
+            fb.pushInfo(f"Water-quality run {run_no + 1}/{n_runs}...")
+            fb.setProgress(int(p0))
+
+        G.solveMSXCompleteHydraulics()
+        G.initializeMSXQualityAnalysis(0)
+
+        n_nodes = G.getNodeCount()
+        n_species = G.getMSXSpeciesCount()
+        duration = G.getTimeSimulationDuration()
+        time_steps = int(duration / G.getMSXTimeStep()) + 1
+        quality = {node: np.zeros((time_steps, n_species)) for node in range(1, n_nodes + 1)}
+        getqual = getattr(getattr(G, "msx", None), "MSXgetqual", None) or G.getMSXSpeciesConcentration
+        species = range(1, n_species + 1)
+
+        def collect(k):
+            for node, arr in quality.items():
+                row = arr[k]
+                for s in species:
+                    row[s - 1] = getqual(0, node, s)
+
+        collect(0)
+        times = [0]
+        k, t, tleft = 1, 0, 1
+        last = -1
+        while tleft > 0 and t != duration:
+            if fb is not None and fb.isCanceled():
+                raise RuntimeError("Simulation cancelled.")
+            t, tleft = G.stepMSXQualityAnalysisTimeLeft()
+            times.append(t)
+            collect(k)
+            k += 1
+            if fb is not None and duration:
+                p = int(p0 + span * min(t / duration, 1.0))
+                if p != last:
+                    fb.setProgress(p)
+                    last = p
+
+        try:
+            from epyt.epanet import EpytValues
+            out = EpytValues()
+        except ImportError:
+            import types
+            out = types.SimpleNamespace()
+        out.Quality = quality
+        out.Time = np.array(times)
+        return out
+
     def run_simulation(self):
         if self.feedback is not None:
             self.feedback.setProgress(20)
@@ -417,10 +543,6 @@ class WaterQualitySimulation:
                 "Starting to Simulate...")
         G = self.G
         self.MSX_comps = []
-
-        default_result = G.getMSXComputedQualityNode()  # default scenario no uncertainties
-        self.MSX_comps.append(default_result)
-        self.MSX_comp = default_result
 
         demand_scenarios = self.bd_mcs if any(t == 4 for t in self.Input_Type) else [None]
 
@@ -435,6 +557,14 @@ class WaterQualitySimulation:
         v4 = len(demand_scenarios) if demand_scenarios != [None] else 1
         # Total number of scenarios
         total_scenarios = v1 * v2 * v3 * v4
+        # so it is skipped - this halves the run time of an ordinary scenario.
+        has_variations = bool(idx_type1 or idx_type2 or idx_type3 or demand_scenarios != [None])
+        self._n_runs = 1 + (total_scenarios if has_variations else 0)
+        self._run_no = 0
+
+        default_result = self.computed_quality_node()  # default scenario no uncertainties
+        self.MSX_comps.append(default_result)
+        self.MSX_comp = default_result
         #  type 1
         for i1 in idx_type1 or [None]:
             variations_1 = [(None, None)]
@@ -476,7 +606,8 @@ class WaterQualitySimulation:
                         node = self.sensor_id[i2]
                         init_val = self.initial_concentration[i2]
                         uncertainty = self.MSX_uncertainty[i2] / 100
-                        node_idx = self.sensor_index[i2] - 1
+                        # sensor_index is None for "all_nodes_initial"
+                        node_idx = self.sensor_index[i2] - 1 if self.sensor_index[i2] is not None else None
                         species_idx = self.species_indices[i2] - 1
                         variations_2 = [
                             (init_val * (1 - uncertainty),),
@@ -490,7 +621,7 @@ class WaterQualitySimulation:
                             if node == "all_nodes_initial":
                                 nodes_count = self.G.getNodeCount()
                                 for j in range(nodes_count):
-                                    values[j][species_index] = init_value
+                                    values[j][species_idx] = val2[0]
                             else:
                                 values[node_idx][species_idx] = val2[0]
 
@@ -522,15 +653,18 @@ class WaterQualitySimulation:
                                     if bd is not None:
                                         self.G.setNodeBaseDemands(bd)
 
-                                    quality_result = G.getMSXComputedQualityNode()
+                                    if not has_variations:
+                                        continue  # identical to the default run above
+
+                                    quality_result = self.computed_quality_node()
                                     self.MSX_comps.append(quality_result)
                                     scenario_index += 1
                                     if self.feedback is not None and total_scenarios > 0:
-                                        progress = 20 + int((scenario_index / total_scenarios) * 80)
-                                        self.feedback.setProgress(progress)
-                                        self.feedback.pushInfo(
-                                            f"Progress: {progress}% - Scenario {scenario_index}/{total_scenarios}")
+                                        self.feedback.pushInfo(f"Scenario {scenario_index}/{total_scenarios} done")
 
+        if self.feedback is not None:
+            self.feedback.setProgress(96)
+            self.feedback.pushInfo("Collecting results...")
         self.MSXunits = G.getMSXSpeciesUnits()
         self.speiciesindecesmsx = G.getMSXSpeciesIndex()
         self.soeciesnamesmsx = G.getMSXSpeciesNameID()
@@ -543,6 +677,9 @@ class WaterQualitySimulation:
             self.feedback.pushInfo(f"Processing step 100%...")
 
         mes = self.Measured_Chlorine()
+
+        if self.global_times is None or len(self.global_times) == 0:
+            self.global_times = self.simulation_times(self.MSX_comp.Time)
 
         return (self.MSX_comps[0], self.node_id, self.species_names_function, self.MSX_comps, self.global_times,
                 self.soeciesnamesmsx, self.MSXunits, mes)
@@ -686,14 +823,14 @@ class WaterQualitySimulation:
     def plot_data(self, measured_data, simulated_data, sensor_index, species_index, species_names,
                   sensor_description, subtitle=None, show_measured=True):
 
-        from matplotlib import cm
+        import matplotlib
         import matplotlib.colors as mcolors
         from itertools import cycle
         import matplotlib.dates as mdates
         from matplotlib.ticker import MaxNLocator
         from datetime import datetime, timedelta
         base_pool = list(plt.rcParams['axes.prop_cycle'].by_key()['color'])
-        tab20_pool = [mcolors.to_hex(cm.get_cmap('tab20')(i)) for i in range(cm.get_cmap('tab20').N)]
+        tab20_pool = [mcolors.to_hex(matplotlib.colormaps['tab20'](i)) for i in range(matplotlib.colormaps['tab20'].N)]
         colour_pool = [c for c in base_pool if c != "blue"] + [c for c in tab20_pool if c != "blue"]
         colour_cycle = cycle(colour_pool)
 
@@ -972,7 +1109,7 @@ class WaterQualitySimulation:
         from matplotlib import cm
         import matplotlib.colors as mcolors
         import matplotlib.pyplot as plt
-        from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
+        from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
         from matplotlib.figure import Figure
         import matplotlib.dates as mdates
         from matplotlib.ticker import MaxNLocator
